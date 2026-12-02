@@ -1,4 +1,6 @@
-import { InvoiceStatus, InvoiceItemType, PaymentMethod } from '@prisma/client';
+import { InvoiceStatus, InvoiceItemType, PaymentMethod, RefundStatus } from '@prisma/client';
+
+export type ManualDiscountType = 'PERCENTAGE' | 'FIXED';
 
 export interface CreateInvoiceInput {
   appointmentId?: string;
@@ -9,6 +11,12 @@ export interface CreateInvoiceInput {
   date?: string | Date;
   invoiceNumber?: string;
   discount?: number;
+  loyaltyDiscount?: number;
+  manualDiscountType?: ManualDiscountType | null;
+  manualDiscountValue?: number;
+  manualDiscountAmount?: number;
+  pointsRedeemed?: number;
+  pointsEarned?: number;
   promoCode?: string | null;
   promoCodeId?: string | null;
   promoDiscount?: number;
@@ -45,6 +53,10 @@ export interface AddInvoiceItemInput {
 
 export interface UpdateInvoiceInput {
   discount?: number;
+  loyaltyDiscount?: number;
+  manualDiscountType?: ManualDiscountType | null;
+  manualDiscountValue?: number;
+  manualDiscountAmount?: number;
   promoCode?: string | null;
   promoCodeId?: string | null;
   promoDiscount?: number;
@@ -59,6 +71,34 @@ export interface InvoiceQueryFilter {
   date?: string;
   clientId?: string;
   search?: string;
+  page?: number | string;
+  limit?: number | string;
+}
+
+export interface CancelInvoiceInput {
+  reason: string;
+}
+
+export interface CreateRefundInput {
+  amount: number;
+  refundMethod?: PaymentMethod;
+  reason: string;
+  notes?: string | null;
+  status?: RefundStatus;
+  failureReason?: string | null;
+  cancelInvoice?: boolean;
+}
+
+export interface UpdateRefundStatusInput {
+  status: 'COMPLETED' | 'FAILED';
+  failureReason?: string | null;
+  notes?: string | null;
+  cancelInvoice?: boolean;
+}
+
+export interface RefundQueryFilter {
+  invoiceId?: string;
+  status?: RefundStatus;
   page?: number | string;
   limit?: number | string;
 }

@@ -42,6 +42,8 @@ router.get('/invoices/:id/receipt-status', (0, roleMiddleware_1.allowRoles)('MAN
 router.post('/triggers/celebrations', (0, roleMiddleware_1.allowRoles)('MANAGER', 'RECEPTION'), (req, res, next) => whatsapp_controller_1.whatsappController.triggerCelebrations(req, res, next));
 // POST /api/v1/whatsapp/triggers/rebooking-reminders - Rebooking retention trigger (Manager, Reception)
 router.post('/triggers/rebooking-reminders', (0, roleMiddleware_1.allowRoles)('MANAGER', 'RECEPTION'), (req, res, next) => whatsapp_controller_1.whatsappController.triggerRebookingReminders(req, res, next));
+// POST /api/v1/whatsapp/triggers/new-client-second-offer - New client second-visit offer trigger (Manager, Reception)
+router.post('/triggers/new-client-second-offer', (0, roleMiddleware_1.allowRoles)('MANAGER', 'RECEPTION'), (req, res, next) => whatsapp_controller_1.whatsappController.triggerNewClientSecondOffer(req, res, next));
 // POST /api/v1/whatsapp/triggers/daily-close - Trigger Daily Close summary to Boss (Manager, Reception)
 router.post('/triggers/daily-close', (0, roleMiddleware_1.allowRoles)('MANAGER', 'RECEPTION'), (req, res, next) => whatsapp_controller_1.whatsappController.triggerDailyClose(req, res, next));
 // POST /api/v1/whatsapp/triggers/client-welcome - Welcome message trigger (Manager, Reception)

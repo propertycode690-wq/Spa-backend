@@ -69,6 +69,27 @@ enum InvoiceStatus {
   DRAFT
   PENDING_PAYMENT
   PAID
+  CANCELLED
+  PARTIALLY_REFUNDED
+  REFUNDED
+}
+
+enum PaymentStatus {
+  COMPLETED
+  PARTIALLY_REFUNDED
+  REFUNDED
+  FAILED
+}
+
+enum RefundStatus {
+  PENDING
+  COMPLETED
+  FAILED
+}
+
+enum RefundType {
+  MANUAL
+  GATEWAY
 }
 
 enum InvoiceItemType {
@@ -233,6 +254,8 @@ model User {
   recordedPreferenceAudits      ClientPreferenceAuditLog[] @relation("PreferenceAuditStaff")
   recordedClientTypeAudits      ClientTypeAuditLog[]     @relation("ClientTypeAuditStaff")
   recordedInfluencerPayouts     InfluencerPayout[]       @relation("InfluencerPayoutPaidBy")
+  cancelledInvoices             Invoice[]                @relation("InvoiceCancelledBy")
+  processedRefunds              InvoiceRefund[]          @relation("RefundProcessedBy")
 
   @@index([roleId])
   @@map("user")
@@ -435,6 +458,10 @@ model Invoice {
   status                InvoiceStatus          @default(DRAFT)
   subtotal              Decimal                @default(0) @db.Decimal(10, 2)
   discount              Decimal                @default(0) @db.Decimal(10, 2)
+  loyaltyDiscount       Decimal                @default(0) @db.Decimal(10, 2)
+  manualDiscountType    String?                @db.VarChar(20)
+  manualDiscountValue   Decimal                @default(0) @db.Decimal(10, 2)
+  manualDiscountAmount  Decimal                @default(0) @db.Decimal(10, 2)
   total                 Decimal                @default(0) @db.Decimal(10, 2)
   pointsEarned          Int                    @default(0)
   pointsRedeemed        Int                    @default(0)
@@ -442,10 +469,16 @@ model Invoice {
   promoCode             PromoCode?             @relation(fields: [promoCodeId], references: [id], onDelete: SetNull)
   promoDiscount         Decimal                @default(0) @db.Decimal(10, 2)
   vipDiscount           Decimal                @default(0) @db.Decimal(10, 2)
+  cancelledAt           DateTime?
+  cancelledById         String?
+  cancelledBy           User?                  @relation("InvoiceCancelledBy", fields: [cancelledById], references: [id], onDelete: SetNull)
+  cancellationReason    String?                @db.Text
+  refundedAmount        Decimal                @default(0) @db.Decimal(10, 2)
   createdAt             DateTime               @default(now())
   updatedAt             DateTime               @updatedAt
   items                 InvoiceItem[]
   payments              Payment[]
+  refunds               InvoiceRefund[]
   employeeCommissions   EmployeeCommission[]
   loyaltyTransactions   LoyaltyTransaction[]
   technicianCommissions TechnicianCommission[]
@@ -457,6 +490,7 @@ model Invoice {
   @@index([status])
   @@index([date])
   @@index([promoCodeId])
+  @@index([cancelledById])
   @@map("invoice")
 }
 
@@ -493,6 +527,7 @@ model Payment {
   invoice       Invoice       @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
   amount        Decimal       @db.Decimal(10, 2)
   paymentMethod PaymentMethod
+  status        PaymentStatus @default(COMPLETED)
   receivedById  String
   receivedBy    User          @relation("ReceivedPayments", fields: [receivedById], references: [id], onDelete: Restrict)
   paidAt        DateTime      @default(now())
@@ -503,8 +538,34 @@ model Payment {
   @@index([invoiceId])
   @@index([receivedById])
   @@index([paymentMethod])
+  @@index([status])
   @@index([paidAt])
   @@map("payment")
+}
+
+model InvoiceRefund {
+  id            String        @id @default(uuid())
+  invoiceId     String
+  invoice       Invoice       @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  reference     String        @unique
+  amount        Decimal       @db.Decimal(10, 2)
+  refundMethod  PaymentMethod
+  refundType    RefundType    @default(MANUAL)
+  status        RefundStatus  @default(COMPLETED)
+  reason        String        @db.Text
+  notes         String?       @db.Text
+  failureReason String?       @db.Text
+  processedById String
+  processedBy   User          @relation("RefundProcessedBy", fields: [processedById], references: [id], onDelete: Restrict)
+  refundedAt    DateTime?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  @@index([invoiceId])
+  @@index([processedById])
+  @@index([status])
+  @@index([refundedAt])
+  @@map("invoicerefund")
 }
 
 model ServiceStock {

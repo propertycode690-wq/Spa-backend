@@ -229,6 +229,19 @@ class WhatsAppController {
             next(error);
         }
     }
+    async triggerNewClientSecondOffer(req, res, next) {
+        try {
+            const data = await whatsapp_service_1.whatsappService.processNewClientSecondOffers(req.body?.clientId);
+            res.status(constants_1.HTTP_STATUS.OK).json({
+                success: true,
+                message: 'New client second-visit offers processed',
+                data,
+            });
+        }
+        catch (error) {
+            next(error);
+        }
+    }
     async sendCustom(req, res, next) {
         try {
             const validated = whatsapp_validation_1.sendCustomMessageSchema.parse(req.body);
@@ -374,9 +387,9 @@ class WhatsAppController {
     async testSendHoliday(req, res, next) {
         try {
             const idOrCode = getParamId(req, 'id');
-            const { phone, clientName } = req.body;
+            const { phone, clientName, language } = req.body;
             const targetPhone = phone || whatsapp_service_1.whatsappService.getBossPhoneNumber() || '+237676761349';
-            const result = await holiday_service_1.holidayService.testSendGreeting(idOrCode, targetPhone, clientName);
+            const result = await holiday_service_1.holidayService.testSendGreeting(idOrCode, targetPhone, clientName, language);
             res.status(result.success ? constants_1.HTTP_STATUS.OK : constants_1.HTTP_STATUS.BAD_REQUEST).json({
                 success: result.success,
                 message: result.success ? `Test greeting sent successfully to ${targetPhone}!` : `Failed to send test greeting: ${result.error || 'Provider rejected message'}`,

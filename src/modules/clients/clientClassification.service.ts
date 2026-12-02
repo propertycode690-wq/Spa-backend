@@ -27,6 +27,22 @@ import { normalizeClientType } from './clients.validation';
 const DOUALA_TIMEZONE = 'Africa/Douala';
 
 export class ClientClassificationService {
+  private inFlightClassifications = new Map<string, Promise<ClassificationResult>>();
+
+  /**
+   * Fire-and-forget post-transaction classification trigger.
+   * Deduplicated per clientId via classifyClient concurrency guard.
+   */
+  triggerAsyncClassification(clientId: string | null | undefined, sourceContext: string): void {
+    if (!clientId) return;
+    this.classifyClient(clientId).catch((err: any) => {
+      logger.warn(`[ClientClassification] Post-tx classification failed (${sourceContext})`, {
+        clientId,
+        error: err?.message || String(err),
+      });
+    });
+  }
+
   /**
    * Calculate verified eligible spend and paid visits for a client.
    * Prevents duplicate counting of invoices and excludes full refunds.
@@ -224,8 +240,23 @@ export class ClientClassificationService {
 
   /**
    * Classify a single client and persist metrics & audit logs if changed.
+   * Serializes concurrent calls for the same clientId to prevent duplicate
+   * audit logs and duplicate WhatsApp reclassification messages.
    */
   async classifyClient(clientId: string): Promise<ClassificationResult> {
+    const existing = this.inFlightClassifications.get(clientId);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = this.runClassifyClient(clientId).finally(() => {
+      this.inFlightClassifications.delete(clientId);
+    });
+    this.inFlightClassifications.set(clientId, promise);
+    return promise;
+  }
+
+  private async runClassifyClient(clientId: string): Promise<ClassificationResult> {
     const client = await prisma.client.findUnique({
       where: { id: clientId },
       select: {
@@ -485,7 +516,13 @@ export class ClientClassificationService {
         await whatsappService.triggerWinBack(client.id);
       }
 
-      // 2. Promotion to VIP: Trigger VIP Exclusive Welcome
+      // 2. Prospect -> New upgrade: Trigger New Client Welcome
+      if (oldType === 'PROSPECT' && newType === 'NEW') {
+        logger.info(`[ClientClassification] Triggering New Client Welcome for client ${client.name} (${client.id})`);
+        await whatsappService.triggerNewClientWelcome(client.id);
+      }
+
+      // 3. Promotion to VIP: Trigger VIP Exclusive Welcome
       if (newType === 'VIP' && oldType !== 'VIP') {
         logger.info(`[ClientClassification] Triggering VIP Welcome for client ${client.name} (${client.id})`);
         await whatsappService.triggerVipWelcome(client.id);

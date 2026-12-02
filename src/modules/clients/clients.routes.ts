@@ -62,10 +62,10 @@ router.post(
   (req, res, next) => clientsController.runClassification(req, res, next)
 );
 
-// PATCH /api/v1/clients/:id/client-type — Manual Client Type Override (Manager, Reception, Marketer)
+// PATCH /api/v1/clients/:id/client-type — Manual Client Type Override (Manager ONLY per gap audit Module 11)
 router.patch(
   '/:id/client-type',
-  allowRoles('MANAGER', 'RECEPTION', 'MARKETER'),
+  allowRoles('MANAGER'),
   (req, res, next) => clientsController.updateClientType(req, res, next)
 );
 

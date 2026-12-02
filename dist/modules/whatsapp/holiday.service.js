@@ -354,6 +354,7 @@ class HolidayService {
         const name = clientName && clientName.trim() ? clientName.trim() : 'Cher(e) Client(e)';
         return exports.UNIVERSAL_HOLIDAY_TEMPLATE_FR.replace('{NAME}', name).replace('{OCCASION}', cleanOccasion);
     }
+    dispatchedHolidaySlots = new Set();
     /**
      * Checks if any active holiday falls on the given date (in Africa/Douala timezone)
      * dateStr: "YYYY-MM-DD"
@@ -383,6 +384,27 @@ class HolidayService {
         return matched;
     }
     /**
+     * Returns active holidays on dateStr whose configured timing (HH:mm in Africa/Douala)
+     * has arrived and has not yet been processed in the current timing slot today.
+     */
+    getHolidaysDueAt(dateStr, timeHHmm) {
+        const [nowH, nowM] = timeHHmm.split(':').map((n) => parseInt(n, 10));
+        const nowMinutes = (Number.isFinite(nowH) ? nowH : 9) * 60 + (Number.isFinite(nowM) ? nowM : 0);
+        return this.getHolidaysForDate(dateStr).filter((h) => {
+            const timingStr = (h.timing || '09:00').trim();
+            const [hStr, mStr] = timingStr.split(':');
+            const targetH = parseInt(hStr, 10);
+            const targetM = parseInt(mStr, 10);
+            const targetMinutes = (Number.isFinite(targetH) ? targetH : 9) * 60 + (Number.isFinite(targetM) ? targetM : 0);
+            const slotKey = `${dateStr}:${h.code}:${timingStr}`;
+            return nowMinutes >= targetMinutes && !this.dispatchedHolidaySlots.has(slotKey);
+        });
+    }
+    markHolidaySlotDispatched(dateStr, holiday) {
+        const timingStr = (holiday.timing || '09:00').trim();
+        this.dispatchedHolidaySlots.add(`${dateStr}:${holiday.code}:${timingStr}`);
+    }
+    /**
      * Dispatches greetings for a specific holiday to all eligible clients
      * Enforces:
      * 1. Religious preference filtering (never send religious campaigns to Neutral Only or Not Provided)
@@ -399,6 +421,7 @@ class HolidayService {
         // Fetch all active clients with a phone number and their preference attributes
         const clients = await database_1.default.client.findMany({
             where: {
+                isActive: true,
                 OR: [
                     { phone: { not: '' } },
                     { whatsapp: { not: '' } },
@@ -503,21 +526,28 @@ class HolidayService {
     /**
      * Test send greeting to a specific phone number
      */
-    async testSendGreeting(holidayCode, targetPhone, testName) {
+    async testSendGreeting(holidayCode, targetPhone, testName, language) {
         const list = this.getHolidays();
         const holiday = list.find((h) => h.code === holidayCode || h.id === holidayCode);
         const rawHolidayName = holiday ? holiday.name : 'Special Holiday';
         // Remove forward slashes / because Meta WhatsApp Cloud API marketing delivery blocks / in body variables
         const holidayName = rawHolidayName.replace(/\s*\/\s*/g, ' - ').trim();
-        const clientName = (testName && testName.trim() ? testName.trim() : 'Valued Client')
+        const rawLang = String(language || 'FR').trim().toUpperCase();
+        const resolvedLang = rawLang === 'EN' || rawLang === 'ENGLISH'
+            ? 'EN'
+            : rawLang === 'BOTH' || rawLang === 'BILINGUAL'
+                ? 'BOTH'
+                : 'FR';
+        const fallbackName = resolvedLang === 'EN' ? 'Valued Client' : 'Cher(e) Client(e)';
+        const clientName = (testName && testName.trim() ? testName.trim() : fallbackName)
             .replace(/[\r\n\t]/g, ' ')
             .replace(/\s+/g, ' ')
             .slice(0, 60);
-        const message = this.formatMessage(clientName, holidayName);
+        const message = this.formatMessage(clientName, holidayName, resolvedLang);
         const templateMetadata = {
             template: {
                 name: exports.META_HOLIDAY_TEMPLATE_NAME,
-                language: 'en',
+                language: resolvedLang === 'EN' ? 'en' : 'fr',
                 components: [
                     {
                         type: 'body',
@@ -557,6 +587,7 @@ class HolidayService {
         return {
             success: res.success,
             renderedMessage: message,
+            language: resolvedLang,
             error: res.failureReason,
         };
     }

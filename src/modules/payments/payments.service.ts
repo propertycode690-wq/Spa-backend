@@ -1,12 +1,13 @@
 import { loyaltyService } from '../loyalty/loyalty.service';
 import { commissionsService } from '../commissions/commissions.service';
 import { influencersService } from '../influencers/influencers.service';
-import { PaymentMethod, InvoiceStatus } from '@prisma/client';
+import { PaymentMethod, InvoiceStatus, PaymentStatus } from '@prisma/client';
 import prisma from '../../config/database';
 import { AppError } from '../../middleware/errorHandler';
 import { HTTP_STATUS } from '../../config/constants';
 import { RecordPaymentInput, PaymentQueryFilter, AuthContextUser } from './payments.types';
 import { whatsappService } from '../whatsapp/whatsapp.service';
+import { clientClassificationService } from '../clients/clientClassification.service';
 import { logger } from '../../utils/logger';
 
 export class PaymentsService {
@@ -24,16 +25,30 @@ export class PaymentsService {
       throw new AppError('Invoice not found', HTTP_STATUS.NOT_FOUND);
     }
 
-    // 2. Reject if invoice is already fully paid
+    // 2. Reject if invoice is cancelled, refunded, or already fully paid
+    if (invoice.status === InvoiceStatus.CANCELLED) {
+      throw new AppError('Cannot record payment for a CANCELLED invoice', HTTP_STATUS.BAD_REQUEST);
+    }
+    if (
+      invoice.status === InvoiceStatus.REFUNDED ||
+      invoice.status === InvoiceStatus.PARTIALLY_REFUNDED
+    ) {
+      throw new AppError('Cannot record payment for a refunded invoice', HTTP_STATUS.BAD_REQUEST);
+    }
     if (invoice.status === InvoiceStatus.PAID) {
       throw new AppError('Invoice is already fully paid', HTTP_STATUS.BAD_REQUEST);
     }
 
-    // 3. Calculate paid amount and remaining amount
-    const paidSoFar = invoice.payments.reduce((sum, p) => sum + Number(p.amount), 0);
+    // 3. Calculate paid amount and remaining amount (excluding FAILED payments)
+    const paidSoFar = invoice.payments
+      .filter((p) => p.status !== PaymentStatus.FAILED)
+      .reduce((sum, p) => sum + Number(p.amount), 0);
     const remainingAmount = Math.max(0, Number(invoice.total) - paidSoFar);
 
-    // 4. Overpayment check: Reject if payment exceeds remaining balance
+    // 4. Amount & Overpayment checks
+    if (remainingAmount > 0 && data.amount <= 0) {
+      throw new AppError('Payment amount must be greater than zero', HTTP_STATUS.BAD_REQUEST);
+    }
     if (data.amount > remainingAmount) {
       throw new AppError(
         `Payment amount (${data.amount} FCFA) exceeds remaining balance (${remainingAmount} FCFA)`,
@@ -128,6 +143,11 @@ export class PaymentsService {
       });
     }
 
+    // Re-evaluate client classification after full payment commits (non-blocking)
+    if (isFullyPaid && invoice.clientId) {
+      clientClassificationService.triggerAsyncClassification(invoice.clientId, 'payments.recordPayment');
+    }
+
     return {
       payment: result,
       invoiceSummary: {
@@ -159,7 +179,14 @@ export class PaymentsService {
         orderBy: { paidAt: 'desc' },
         include: {
           invoice: {
-            select: { id: true, invoiceNumber: true, total: true, status: true, clientId: true },
+            select: {
+              id: true,
+              invoiceNumber: true,
+              total: true,
+              refundedAmount: true,
+              status: true,
+              clientId: true,
+            },
           },
           receivedBy: {
             select: { id: true, email: true, staffProfile: { select: { name: true } } },

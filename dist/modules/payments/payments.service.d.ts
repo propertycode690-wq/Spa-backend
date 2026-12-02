@@ -13,6 +13,7 @@ export declare class PaymentsService {
             id: string;
             createdAt: Date;
             updatedAt: Date;
+            status: import(".prisma/client").$Enums.PaymentStatus;
             invoiceId: string;
             notes: string | null;
             paidAt: Date;
@@ -37,6 +38,7 @@ export declare class PaymentsService {
                 clientId: string | null;
                 invoiceNumber: string;
                 total: import("@prisma/client/runtime/library").Decimal;
+                refundedAmount: import("@prisma/client/runtime/library").Decimal;
             };
             receivedBy: {
                 staffProfile: {
@@ -49,6 +51,7 @@ export declare class PaymentsService {
             id: string;
             createdAt: Date;
             updatedAt: Date;
+            status: import(".prisma/client").$Enums.PaymentStatus;
             invoiceId: string;
             notes: string | null;
             paidAt: Date;
@@ -112,12 +115,20 @@ export declare class PaymentsService {
             clientPhone: string | null;
             subtotal: import("@prisma/client/runtime/library").Decimal;
             discount: import("@prisma/client/runtime/library").Decimal;
+            loyaltyDiscount: import("@prisma/client/runtime/library").Decimal;
+            manualDiscountType: string | null;
+            manualDiscountValue: import("@prisma/client/runtime/library").Decimal;
+            manualDiscountAmount: import("@prisma/client/runtime/library").Decimal;
             total: import("@prisma/client/runtime/library").Decimal;
             pointsEarned: number;
             pointsRedeemed: number;
             promoCodeId: string | null;
             promoDiscount: import("@prisma/client/runtime/library").Decimal;
             vipDiscount: import("@prisma/client/runtime/library").Decimal;
+            cancelledAt: Date | null;
+            cancelledById: string | null;
+            cancellationReason: string | null;
+            refundedAmount: import("@prisma/client/runtime/library").Decimal;
         };
         receivedBy: {
             staffProfile: {
@@ -130,6 +141,7 @@ export declare class PaymentsService {
         id: string;
         createdAt: Date;
         updatedAt: Date;
+        status: import(".prisma/client").$Enums.PaymentStatus;
         invoiceId: string;
         notes: string | null;
         paidAt: Date;

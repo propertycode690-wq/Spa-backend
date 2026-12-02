@@ -59,11 +59,18 @@ export declare class HolidayService {
      * Format message using Universal Template with client preferred language (FR, EN, or BOTH)
      */
     formatMessage(clientName: string, occasionName: string, lang?: 'EN' | 'FR' | 'BOTH'): string;
+    private dispatchedHolidaySlots;
     /**
      * Checks if any active holiday falls on the given date (in Africa/Douala timezone)
      * dateStr: "YYYY-MM-DD"
      */
     getHolidaysForDate(dateStr: string): HolidayOccasion[];
+    /**
+     * Returns active holidays on dateStr whose configured timing (HH:mm in Africa/Douala)
+     * has arrived and has not yet been processed in the current timing slot today.
+     */
+    getHolidaysDueAt(dateStr: string, timeHHmm: string): HolidayOccasion[];
+    markHolidaySlotDispatched(dateStr: string, holiday: HolidayOccasion): void;
     /**
      * Dispatches greetings for a specific holiday to all eligible clients
      * Enforces:
@@ -83,9 +90,10 @@ export declare class HolidayService {
     /**
      * Test send greeting to a specific phone number
      */
-    testSendGreeting(holidayCode: string, targetPhone: string, testName?: string): Promise<{
+    testSendGreeting(holidayCode: string, targetPhone: string, testName?: string, language?: string): Promise<{
         success: boolean;
         renderedMessage: string;
+        language: 'EN' | 'FR' | 'BOTH';
         error?: string;
     }>;
 }

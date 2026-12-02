@@ -79,6 +79,11 @@ router.post('/triggers/rebooking-reminders', allowRoles('MANAGER', 'RECEPTION'),
   whatsappController.triggerRebookingReminders(req, res, next)
 );
 
+// POST /api/v1/whatsapp/triggers/new-client-second-offer - New client second-visit offer trigger (Manager, Reception)
+router.post('/triggers/new-client-second-offer', allowRoles('MANAGER', 'RECEPTION'), (req, res, next) =>
+  whatsappController.triggerNewClientSecondOffer(req, res, next)
+);
+
 // POST /api/v1/whatsapp/triggers/daily-close - Trigger Daily Close summary to Boss (Manager, Reception)
 router.post('/triggers/daily-close', allowRoles('MANAGER', 'RECEPTION'), (req, res, next) =>
   whatsappController.triggerDailyClose(req, res, next)

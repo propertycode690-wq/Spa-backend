@@ -1,7 +1,18 @@
 import { loyaltyService } from '../loyalty/loyalty.service';
 import { commissionsService } from '../commissions/commissions.service';
 import { influencersService } from '../influencers/influencers.service';
-import { InvoiceStatus, InvoiceItemType, AppointmentStatus, AppointmentServiceStatus, PaymentMethod, Prisma } from '@prisma/client';
+import { clientClassificationService } from '../clients/clientClassification.service';
+import {
+  InvoiceStatus,
+  InvoiceItemType,
+  AppointmentStatus,
+  AppointmentServiceStatus,
+  PaymentMethod,
+  PaymentStatus,
+  RefundStatus,
+  RefundType,
+  Prisma,
+} from '@prisma/client';
 import prisma from '../../config/database';
 import { logger } from '../../utils/logger';
 import { AppError } from '../../middleware/errorHandler';
@@ -11,8 +22,152 @@ import {
   AddInvoiceItemInput,
   UpdateInvoiceInput,
   InvoiceQueryFilter,
+  CancelInvoiceInput,
+  CreateRefundInput,
+  UpdateRefundStatusInput,
+  RefundQueryFilter,
   AuthContextUser,
+  ManualDiscountType,
 } from './invoices.types';
+
+export interface ComputedInvoiceDiscounts {
+  loyaltyDiscount: number;
+  promoDiscount: number;
+  vipDiscount: number;
+  manualDiscountType: ManualDiscountType | null;
+  manualDiscountValue: number;
+  manualDiscountAmount: number;
+  discount: number;
+  total: number;
+}
+
+export function calculateInvoiceDiscounts(
+  subtotal: number,
+  input: {
+    discount?: number;
+    loyaltyDiscount?: number;
+    promoDiscount?: number;
+    vipDiscount?: number;
+    manualDiscountType?: ManualDiscountType | null;
+    manualDiscountValue?: number;
+    manualDiscountAmount?: number;
+  }
+): ComputedInvoiceDiscounts {
+  const safeSubtotal = Math.max(0, Math.round(Number(subtotal) || 0));
+
+  const loyaltyDiscount = Math.round(Number(input.loyaltyDiscount ?? 0));
+  const promoDiscount = Math.round(Number(input.promoDiscount ?? 0));
+  const vipDiscount = Math.round(Number(input.vipDiscount ?? 0));
+
+  if (!Number.isFinite(loyaltyDiscount) || loyaltyDiscount < 0) {
+    throw new AppError('Loyalty discount cannot be negative', HTTP_STATUS.BAD_REQUEST);
+  }
+  if (!Number.isFinite(promoDiscount) || promoDiscount < 0) {
+    throw new AppError('Promo discount cannot be negative', HTTP_STATUS.BAD_REQUEST);
+  }
+  if (!Number.isFinite(vipDiscount) || vipDiscount < 0) {
+    throw new AppError('VIP discount cannot be negative', HTTP_STATUS.BAD_REQUEST);
+  }
+
+  const baseDiscounts = loyaltyDiscount + promoDiscount + vipDiscount;
+  if (baseDiscounts > safeSubtotal) {
+    throw new AppError(
+      `Combined loyalty/promo discount (${baseDiscounts} FCFA) exceeds invoice subtotal (${safeSubtotal} FCFA)`,
+      HTTP_STATUS.BAD_REQUEST
+    );
+  }
+
+  const eligibleAfterBase = Math.max(0, safeSubtotal - baseDiscounts);
+
+  const hasStructuredManual =
+    input.manualDiscountType !== undefined ||
+    input.manualDiscountValue !== undefined ||
+    input.manualDiscountAmount !== undefined;
+
+  let manualDiscountType: ManualDiscountType | null = null;
+  let manualDiscountValue = 0;
+  let manualDiscountAmount = 0;
+
+  if (input.manualDiscountType === 'PERCENTAGE') {
+    const rawPct = Number(input.manualDiscountValue ?? 0);
+    if (!Number.isFinite(rawPct) || rawPct < 0) {
+      throw new AppError('Manual percentage discount cannot be negative', HTTP_STATUS.BAD_REQUEST);
+    }
+    if (rawPct > 100) {
+      throw new AppError('Manual percentage discount cannot exceed 100%', HTTP_STATUS.BAD_REQUEST);
+    }
+    if (rawPct > 0) {
+      manualDiscountType = 'PERCENTAGE';
+      manualDiscountValue = Number(rawPct.toFixed(2));
+      manualDiscountAmount = Math.round((eligibleAfterBase * rawPct) / 100);
+    }
+  } else if (input.manualDiscountType === 'FIXED') {
+    const rawFixed = Math.round(Number(input.manualDiscountValue ?? input.manualDiscountAmount ?? 0));
+    if (!Number.isFinite(rawFixed) || rawFixed < 0) {
+      throw new AppError('Manual fixed discount cannot be negative', HTTP_STATUS.BAD_REQUEST);
+    }
+    if (rawFixed > eligibleAfterBase) {
+      throw new AppError(
+        `Manual discount (${rawFixed.toLocaleString('en-US')} FCFA) exceeds eligible amount (${eligibleAfterBase.toLocaleString('en-US')} FCFA)`,
+        HTTP_STATUS.BAD_REQUEST
+      );
+    }
+    if (rawFixed > 0) {
+      manualDiscountType = 'FIXED';
+      manualDiscountValue = rawFixed;
+      manualDiscountAmount = rawFixed;
+    }
+  } else if (input.manualDiscountType === null) {
+    manualDiscountType = null;
+    manualDiscountValue = 0;
+    manualDiscountAmount = 0;
+  } else if (input.manualDiscountAmount !== undefined && Number(input.manualDiscountAmount) > 0) {
+    const rawFixed = Math.round(Number(input.manualDiscountAmount));
+    if (!Number.isFinite(rawFixed) || rawFixed < 0) {
+      throw new AppError('Manual discount cannot be negative', HTTP_STATUS.BAD_REQUEST);
+    }
+    if (rawFixed > eligibleAfterBase) {
+      throw new AppError(
+        `Manual discount (${rawFixed.toLocaleString('en-US')} FCFA) exceeds eligible amount (${eligibleAfterBase.toLocaleString('en-US')} FCFA)`,
+        HTTP_STATUS.BAD_REQUEST
+      );
+    }
+    manualDiscountType = 'FIXED';
+    manualDiscountValue = rawFixed;
+    manualDiscountAmount = rawFixed;
+  }
+
+  let totalDiscount = baseDiscounts + manualDiscountAmount;
+
+  // Backward compatibility: legacy client sending only combined `discount` without structured breakdown
+  if (!hasStructuredManual && input.loyaltyDiscount === undefined && input.discount !== undefined) {
+    const legacyDisc = Math.round(Number(input.discount || 0));
+    if (!Number.isFinite(legacyDisc) || legacyDisc < 0) {
+      throw new AppError('Discount cannot be negative', HTTP_STATUS.BAD_REQUEST);
+    }
+    if (legacyDisc > safeSubtotal) {
+      throw new AppError(
+        `Discount (${legacyDisc.toLocaleString('en-US')} FCFA) exceeds invoice subtotal (${safeSubtotal.toLocaleString('en-US')} FCFA)`,
+        HTTP_STATUS.BAD_REQUEST
+      );
+    }
+    totalDiscount = Math.max(baseDiscounts, legacyDisc);
+  }
+
+  totalDiscount = Math.min(safeSubtotal, Math.max(0, totalDiscount));
+  const total = Math.max(0, safeSubtotal - totalDiscount);
+
+  return {
+    loyaltyDiscount,
+    promoDiscount,
+    vipDiscount,
+    manualDiscountType,
+    manualDiscountValue,
+    manualDiscountAmount,
+    discount: totalDiscount,
+    total,
+  };
+}
 
 export class InvoicesService {
   async createInvoice(data: CreateInvoiceInput, authUser: AuthContextUser) {
@@ -192,7 +347,6 @@ export class InvoicesService {
             // Walk-in customers must never be added to the /clients directory!
           }
 
-          let discount = Number(data.discount || 0);
           let resolvedPromo: any = null;
           let promoDiscountAmount = Number(data.promoDiscount || 0);
 
@@ -212,12 +366,21 @@ export class InvoicesService {
               if (validation.valid && validation.promoCode) {
                 resolvedPromo = promoLookup;
                 promoDiscountAmount = validation.discountAmount || 0;
-                discount = Math.max(discount, promoDiscountAmount);
               }
             }
           }
 
-          const total = Math.max(0, combinedSubtotal - discount);
+          const computed = calculateInvoiceDiscounts(combinedSubtotal, {
+            discount: data.discount,
+            loyaltyDiscount: data.loyaltyDiscount,
+            promoDiscount: promoDiscountAmount,
+            vipDiscount: data.vipDiscount,
+            manualDiscountType: data.manualDiscountType,
+            manualDiscountValue: data.manualDiscountValue,
+            manualDiscountAmount: data.manualDiscountAmount,
+          });
+
+          const total = computed.total;
 
           let created: any;
           if (existingInvoice) {
@@ -230,9 +393,17 @@ export class InvoicesService {
               where: { id: existingInvoice.id },
               data: {
                 subtotal: combinedSubtotal,
-                discount,
+                discount: computed.discount,
+                loyaltyDiscount: computed.loyaltyDiscount,
+                manualDiscountType: computed.manualDiscountType,
+                manualDiscountValue: computed.manualDiscountValue,
+                manualDiscountAmount: computed.manualDiscountAmount,
+                promoDiscount: computed.promoDiscount,
+                vipDiscount: computed.vipDiscount,
                 total,
                 status: invoiceStatus,
+                ...(data.pointsRedeemed !== undefined ? { pointsRedeemed: Number(data.pointsRedeemed) } : {}),
+                ...(data.pointsEarned !== undefined ? { pointsEarned: Number(data.pointsEarned) } : {}),
               },
             });
           } else {
@@ -246,11 +417,17 @@ export class InvoicesService {
                 date: dateObj,
                 status: invoiceStatus,
                 subtotal: combinedSubtotal,
-                discount,
+                discount: computed.discount,
+                loyaltyDiscount: computed.loyaltyDiscount,
+                manualDiscountType: computed.manualDiscountType,
+                manualDiscountValue: computed.manualDiscountValue,
+                manualDiscountAmount: computed.manualDiscountAmount,
                 total,
+                pointsRedeemed: Number(data.pointsRedeemed || 0),
+                pointsEarned: Number(data.pointsEarned || 0),
                 promoCodeId: resolvedPromo ? resolvedPromo.id : (data.promoCodeId || null),
-                promoDiscount: promoDiscountAmount,
-                vipDiscount: Number(data.vipDiscount || 0),
+                promoDiscount: computed.promoDiscount,
+                vipDiscount: computed.vipDiscount,
               },
             });
           }
@@ -318,6 +495,7 @@ export class InvoicesService {
 
             if (hasServices) {
               // Snapshot explicitly provided services (Shared Work / updated performed services)
+              const usedApptServiceIds = new Set<string>();
               for (const s of data.services!) {
                 let validServiceId: string | null = null;
                 if (s.serviceId) {
@@ -341,12 +519,24 @@ export class InvoicesService {
                   if (userExists) validTechId = userExists.id;
                 }
 
-                // Check if there is an existing appointmentService for this service
-                const existingApptSvc = appointment.appointmentServices.find(
-                  (asvc: any) =>
-                    asvc.serviceId === validServiceId ||
-                    (asvc.service?.name && (s.name || s.service) && asvc.service.name.toLowerCase() === (s.name || s.service)!.toLowerCase())
-                );
+                // Match unused AppointmentService (prefer matching technician on Shared Work to avoid @unique collision)
+                const svcLabel = (s.name || s.service || '').toLowerCase();
+                const matchesService = (asvc: any) =>
+                  (validServiceId && asvc.serviceId === validServiceId) ||
+                  (asvc.service?.name && svcLabel && asvc.service.name.toLowerCase() === svcLabel);
+                const existingApptSvc =
+                  appointment.appointmentServices.find(
+                    (asvc: any) =>
+                      !usedApptServiceIds.has(asvc.id) &&
+                      matchesService(asvc) &&
+                      (!validTechId || !asvc.technicianId || asvc.technicianId === validTechId)
+                  ) ||
+                  appointment.appointmentServices.find(
+                    (asvc: any) => !usedApptServiceIds.has(asvc.id) && matchesService(asvc)
+                  );
+                if (existingApptSvc) {
+                  usedApptServiceIds.add(existingApptSvc.id);
+                }
 
                 await tx.invoiceItem.create({
                   data: {
@@ -459,6 +649,10 @@ export class InvoicesService {
                 },
               });
             }
+
+            await commissionsService.generateCommissionsForInvoice(created.id, tx);
+            await loyaltyService.awardPointsForInvoice(created.id, tx);
+            await influencersService.generateCommissionForInvoice(created.id, tx);
           }
 
           // Log ClientHistory if client linked & update lastVisitAt
@@ -480,6 +674,10 @@ export class InvoicesService {
 
           return created;
         });
+
+        if (invoice.status === InvoiceStatus.PAID && invoice.clientId) {
+          clientClassificationService.triggerAsyncClassification(invoice.clientId, 'invoices.createInvoice');
+        }
 
         return this.getInvoiceById(invoice.id);
       } catch (err: any) {
@@ -506,8 +704,13 @@ export class InvoicesService {
       throw new AppError('Invoice not found', HTTP_STATUS.NOT_FOUND);
     }
 
-    if (invoice.status === InvoiceStatus.PAID) {
-      throw new AppError('Cannot add items to a PAID invoice', HTTP_STATUS.BAD_REQUEST);
+    if (
+      invoice.status === InvoiceStatus.PAID ||
+      invoice.status === InvoiceStatus.CANCELLED ||
+      invoice.status === InvoiceStatus.REFUNDED ||
+      invoice.status === InvoiceStatus.PARTIALLY_REFUNDED
+    ) {
+      throw new AppError(`Cannot add items to a ${invoice.status} invoice`, HTTP_STATUS.BAD_REQUEST);
     }
 
     return prisma.$transaction(async (tx) => {
@@ -546,7 +749,21 @@ export class InvoicesService {
 
       const itemTotal = itemPrice * data.quantity;
       const newSubtotal = Number(invoice.subtotal) + itemTotal;
-      const newTotal = Math.max(0, newSubtotal - Number(invoice.discount));
+      const recalculated = calculateInvoiceDiscounts(newSubtotal, {
+        loyaltyDiscount: Number((invoice as any).loyaltyDiscount || 0),
+        promoDiscount: Number(invoice.promoDiscount || 0),
+        vipDiscount: Number(invoice.vipDiscount || 0),
+        manualDiscountType: ((invoice as any).manualDiscountType as ManualDiscountType | null) || null,
+        manualDiscountValue: Number((invoice as any).manualDiscountValue || 0),
+        manualDiscountAmount: Number((invoice as any).manualDiscountAmount || 0),
+        discount:
+          Number((invoice as any).loyaltyDiscount || 0) === 0 &&
+          Number((invoice as any).manualDiscountAmount || 0) === 0 &&
+          Number(invoice.promoDiscount || 0) === 0
+            ? Number(invoice.discount || 0)
+            : undefined,
+      });
+      const newTotal = recalculated.total;
 
       const createdItem = await tx.invoiceItem.create({
         data: {
@@ -564,6 +781,8 @@ export class InvoicesService {
         where: { id: invoice.id },
         data: {
           subtotal: newSubtotal,
+          discount: recalculated.discount,
+          manualDiscountAmount: recalculated.manualDiscountAmount,
           total: newTotal,
         },
       });
@@ -868,13 +1087,56 @@ export class InvoicesService {
             },
           },
           payments: true,
+          cancelledBy: {
+            select: { id: true, email: true, staffProfile: { select: { name: true } } },
+          },
+          refunds: {
+            include: {
+              processedBy: {
+                select: { id: true, email: true, staffProfile: { select: { name: true } } },
+              },
+            },
+            orderBy: { createdAt: 'desc' },
+          },
         },
       }),
     ]);
 
     const formatted = invoices.map((inv) => {
-      const paidAmount = inv.payments.reduce((sum, p) => sum + Number(p.amount), 0);
-      const remainingAmount = Math.max(0, Number(inv.total) - paidAmount);
+      const validPayments = (inv.payments || []).filter((p) => p.status !== PaymentStatus.FAILED);
+      const paidAmount = validPayments.reduce((sum, p) => sum + Number(p.amount), 0);
+      const completedRefunded = (inv.refunds || [])
+        .filter((r) => r.status === RefundStatus.COMPLETED)
+        .reduce((sum, r) => sum + Number(r.amount), 0);
+      const pendingRefunded = (inv.refunds || [])
+        .filter((r) => r.status === RefundStatus.PENDING)
+        .reduce((sum, r) => sum + Number(r.amount), 0);
+      const remainingRefundableAmount = Math.max(
+        0,
+        Number((paidAmount - completedRefunded - pendingRefunded).toFixed(2))
+      );
+      const netPaidAmount = Math.max(0, Number((paidAmount - completedRefunded).toFixed(2)));
+      const remainingAmount =
+        inv.status === InvoiceStatus.CANCELLED || inv.status === InvoiceStatus.REFUNDED
+          ? 0
+          : Math.max(0, Number(inv.total) - paidAmount);
+
+      let paymentStatus: string = 'UNPAID';
+      if (validPayments.length > 0) {
+        if (validPayments.every((p) => p.status === PaymentStatus.REFUNDED)) {
+          paymentStatus = PaymentStatus.REFUNDED;
+        } else if (
+          validPayments.some(
+            (p) => p.status === PaymentStatus.PARTIALLY_REFUNDED || p.status === PaymentStatus.REFUNDED
+          )
+        ) {
+          paymentStatus = PaymentStatus.PARTIALLY_REFUNDED;
+        } else {
+          paymentStatus = PaymentStatus.COMPLETED;
+        }
+      } else if ((inv.payments || []).length > 0) {
+        paymentStatus = PaymentStatus.FAILED;
+      }
 
       let paymentMethodDisplay = 'CASH';
       if (inv.payments && inv.payments.length > 1) {
@@ -894,9 +1156,22 @@ export class InvoicesService {
         }
       }
 
+      const formattedRefunds = (inv.refunds || []).map((r) => ({
+        ...r,
+        amount: Number(r.amount),
+        processedByName: r.processedBy?.staffProfile?.name || r.processedBy?.email || null,
+      }));
+
       return {
         ...inv,
         paymentMethod: paymentMethodDisplay,
+        paymentStatus,
+        cancelledByName: inv.cancelledBy?.staffProfile?.name || inv.cancelledBy?.email || null,
+        refundedAmount: completedRefunded,
+        pendingRefundAmount: pendingRefunded,
+        remainingRefundableAmount,
+        netPaidAmount,
+        refunds: formattedRefunds,
         client: inv.client
           ? {
               ...inv.client,
@@ -978,6 +1253,17 @@ export class InvoicesService {
           },
           orderBy: { paidAt: 'asc' },
         },
+        cancelledBy: {
+          select: { id: true, email: true, staffProfile: { select: { name: true } } },
+        },
+        refunds: {
+          include: {
+            processedBy: {
+              select: { id: true, email: true, staffProfile: { select: { name: true } } },
+            },
+          },
+          orderBy: { createdAt: 'desc' },
+        },
       },
     });
 
@@ -996,8 +1282,40 @@ export class InvoicesService {
       }
     }
 
-    const paidAmount = invoice.payments.reduce((sum, p) => sum + Number(p.amount), 0);
-    const remainingAmount = Math.max(0, Number(invoice.total) - paidAmount);
+    const validPayments = (invoice.payments || []).filter((p) => p.status !== PaymentStatus.FAILED);
+    const paidAmount = validPayments.reduce((sum, p) => sum + Number(p.amount), 0);
+    const completedRefunded = (invoice.refunds || [])
+      .filter((r) => r.status === RefundStatus.COMPLETED)
+      .reduce((sum, r) => sum + Number(r.amount), 0);
+    const pendingRefunded = (invoice.refunds || [])
+      .filter((r) => r.status === RefundStatus.PENDING)
+      .reduce((sum, r) => sum + Number(r.amount), 0);
+    const remainingRefundableAmount = Math.max(
+      0,
+      Number((paidAmount - completedRefunded - pendingRefunded).toFixed(2))
+    );
+    const netPaidAmount = Math.max(0, Number((paidAmount - completedRefunded).toFixed(2)));
+    const remainingAmount =
+      invoice.status === InvoiceStatus.CANCELLED || invoice.status === InvoiceStatus.REFUNDED
+        ? 0
+        : Math.max(0, Number(invoice.total) - paidAmount);
+
+    let paymentStatus: string = 'UNPAID';
+    if (validPayments.length > 0) {
+      if (validPayments.every((p) => p.status === PaymentStatus.REFUNDED)) {
+        paymentStatus = PaymentStatus.REFUNDED;
+      } else if (
+        validPayments.some(
+          (p) => p.status === PaymentStatus.PARTIALLY_REFUNDED || p.status === PaymentStatus.REFUNDED
+        )
+      ) {
+        paymentStatus = PaymentStatus.PARTIALLY_REFUNDED;
+      } else {
+        paymentStatus = PaymentStatus.COMPLETED;
+      }
+    } else if ((invoice.payments || []).length > 0) {
+      paymentStatus = PaymentStatus.FAILED;
+    }
 
     let paymentMethodDisplay = 'CASH';
     if (invoice.payments && invoice.payments.length > 1) {
@@ -1017,9 +1335,22 @@ export class InvoicesService {
       }
     }
 
+    const formattedRefunds = (invoice.refunds || []).map((r) => ({
+      ...r,
+      amount: Number(r.amount),
+      processedByName: r.processedBy?.staffProfile?.name || r.processedBy?.email || null,
+    }));
+
     return {
       ...invoice,
       paymentMethod: paymentMethodDisplay,
+      paymentStatus,
+      cancelledByName: invoice.cancelledBy?.staffProfile?.name || invoice.cancelledBy?.email || null,
+      refundedAmount: completedRefunded,
+      pendingRefundAmount: pendingRefunded,
+      remainingRefundableAmount,
+      netPaidAmount,
+      refunds: formattedRefunds,
       client: invoice.client
         ? {
             ...invoice.client,
@@ -1036,21 +1367,105 @@ export class InvoicesService {
   }
 
   async updateInvoice(id: string, data: UpdateInvoiceInput, authUser: AuthContextUser) {
-    const invoice = await prisma.invoice.findUnique({ where: { id } });
+    const invoice = await prisma.invoice.findUnique({
+      where: { id },
+      include: { payments: true },
+    });
     if (!invoice) {
       throw new AppError('Invoice not found', HTTP_STATUS.NOT_FOUND);
     }
 
-    if (invoice.status === InvoiceStatus.PAID) {
-      throw new AppError('Cannot update a PAID invoice', HTTP_STATUS.BAD_REQUEST);
+    if (
+      invoice.status === InvoiceStatus.PAID ||
+      invoice.status === InvoiceStatus.CANCELLED ||
+      invoice.status === InvoiceStatus.REFUNDED ||
+      invoice.status === InvoiceStatus.PARTIALLY_REFUNDED
+    ) {
+      throw new AppError(`Cannot update a ${invoice.status} invoice`, HTTP_STATUS.BAD_REQUEST);
     }
 
     const updateData: any = {};
-    if (data.status) updateData.status = data.status;
-    if (data.discount !== undefined) {
-      updateData.discount = data.discount;
-      updateData.total = Math.max(0, Number(invoice.subtotal) - data.discount);
+    const hasDiscountUpdate =
+      data.discount !== undefined ||
+      data.loyaltyDiscount !== undefined ||
+      data.promoDiscount !== undefined ||
+      data.vipDiscount !== undefined ||
+      data.manualDiscountType !== undefined ||
+      data.manualDiscountValue !== undefined ||
+      data.manualDiscountAmount !== undefined;
+
+    let effectiveTotal = Number(invoice.total);
+
+    if (hasDiscountUpdate) {
+      const subtotalNum = Number(invoice.subtotal || 0);
+      const hasStructuredFields =
+        data.loyaltyDiscount !== undefined ||
+        data.manualDiscountType !== undefined ||
+        data.manualDiscountValue !== undefined ||
+        data.manualDiscountAmount !== undefined;
+
+      const computed = calculateInvoiceDiscounts(subtotalNum, {
+        discount: hasStructuredFields ? undefined : data.discount,
+        loyaltyDiscount:
+          data.loyaltyDiscount !== undefined
+            ? data.loyaltyDiscount
+            : hasStructuredFields
+            ? Number((invoice as any).loyaltyDiscount || 0)
+            : undefined,
+        promoDiscount:
+          data.promoDiscount !== undefined ? data.promoDiscount : Number(invoice.promoDiscount || 0),
+        vipDiscount:
+          data.vipDiscount !== undefined ? data.vipDiscount : Number(invoice.vipDiscount || 0),
+        manualDiscountType:
+          data.manualDiscountType !== undefined
+            ? data.manualDiscountType
+            : hasStructuredFields
+            ? (((invoice as any).manualDiscountType as ManualDiscountType | null) ?? null)
+            : undefined,
+        manualDiscountValue:
+          data.manualDiscountValue !== undefined
+            ? data.manualDiscountValue
+            : hasStructuredFields
+            ? Number((invoice as any).manualDiscountValue || 0)
+            : undefined,
+        manualDiscountAmount:
+          data.manualDiscountAmount !== undefined
+            ? data.manualDiscountAmount
+            : undefined,
+      });
+
+      const paidSoFar = (invoice.payments || []).reduce((sum, p) => sum + Number(p.amount || 0), 0);
+      if (computed.total < paidSoFar) {
+        throw new AppError(
+          `Discounted total (${computed.total.toLocaleString('en-US')} FCFA) cannot be less than already paid amount (${paidSoFar.toLocaleString('en-US')} FCFA)`,
+          HTTP_STATUS.BAD_REQUEST
+        );
+      }
+
+      updateData.discount = computed.discount;
+      updateData.loyaltyDiscount = computed.loyaltyDiscount;
+      updateData.promoDiscount = computed.promoDiscount;
+      updateData.vipDiscount = computed.vipDiscount;
+      updateData.manualDiscountType = computed.manualDiscountType;
+      updateData.manualDiscountValue = computed.manualDiscountValue;
+      updateData.manualDiscountAmount = computed.manualDiscountAmount;
+      updateData.total = computed.total;
+      effectiveTotal = computed.total;
     }
+
+    if (data.status) {
+      if (data.status === InvoiceStatus.PAID) {
+        const paidSoFar = (invoice.payments || []).reduce((sum, p) => sum + Number(p.amount || 0), 0);
+        if (effectiveTotal > paidSoFar) {
+          throw new AppError(
+            `Cannot mark invoice as PAID while ${effectiveTotal - paidSoFar} FCFA balance remains unpaid`,
+            HTTP_STATUS.BAD_REQUEST
+          );
+        }
+      }
+      updateData.status = data.status;
+    }
+
     if (data.pointsRedeemed !== undefined) {
       updateData.pointsRedeemed = Number(data.pointsRedeemed);
     }
@@ -1084,9 +1499,668 @@ export class InvoicesService {
           performedBy: authUser.id,
         },
       });
+
+      if (data.status === InvoiceStatus.PAID) {
+        clientClassificationService.triggerAsyncClassification(invoice.clientId, 'invoices.updateInvoice');
+      }
     }
 
     return this.getInvoiceById(updated.id);
+  }
+
+  /**
+   * Generate unique sequential refund reference: REF-YYYYMMDD-XXXX
+   */
+  private async generateRefundReference(tx: Prisma.TransactionClient, attemptOffset = 0): Promise<string> {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    const prefix = `REF-${y}${m}${d}-`;
+
+    const existingCount = await tx.invoiceRefund.count({
+      where: { reference: { startsWith: prefix } },
+    });
+
+    const seq = existingCount + 1 + attemptOffset;
+    return `${prefix}${String(seq).padStart(4, '0')}`;
+  }
+
+  /**
+   * Manager-only: Cancel an eligible invoice (preserves record & full audit trail; never deletes).
+   * - Unpaid invoices (DRAFT / PENDING_PAYMENT) -> status CANCELLED + restore retail stock.
+   * - Paid invoices with unrefunded balance -> blocked with explicit instruction to issue refund first (or Refund & Cancel).
+   * - Already fully refunded invoices -> records cancellation metadata (cancelledAt, cancelledById, cancellationReason) while keeping REFUNDED status.
+   */
+  async cancelInvoice(id: string, data: CancelInvoiceInput, authUser: AuthContextUser) {
+    if (String(authUser.role).toUpperCase() !== 'MANAGER') {
+      throw new AppError('Only Managers are authorized to cancel invoices', HTTP_STATUS.FORBIDDEN);
+    }
+
+    const reason = (data.reason || '').trim();
+    if (reason.length < 3) {
+      throw new AppError('Cancellation reason is required (minimum 3 characters)', HTTP_STATUS.BAD_REQUEST);
+    }
+
+    await prisma.$transaction(async (tx) => {
+      // Lock invoice row to prevent duplicate or concurrent cancellation/refund races
+      const lockedRows: any[] = await tx.$queryRaw`SELECT id FROM invoice WHERE id = ${id} FOR UPDATE`;
+      if (!lockedRows || lockedRows.length === 0) {
+        throw new AppError('Invoice not found', HTTP_STATUS.NOT_FOUND);
+      }
+
+      const invoice = await tx.invoice.findUnique({
+        where: { id },
+        include: {
+          items: true,
+          payments: true,
+          refunds: true,
+        },
+      });
+
+      if (!invoice) {
+        throw new AppError('Invoice not found', HTTP_STATUS.NOT_FOUND);
+      }
+
+      if (invoice.status === InvoiceStatus.CANCELLED || invoice.cancelledAt) {
+        throw new AppError('Invoice is already cancelled', HTTP_STATUS.BAD_REQUEST);
+      }
+
+      const validPayments = (invoice.payments || []).filter((p) => p.status !== PaymentStatus.FAILED);
+      const paidAmount = validPayments.reduce((sum, p) => sum + Number(p.amount), 0);
+      const completedRefunded = (invoice.refunds || [])
+        .filter((r) => r.status === RefundStatus.COMPLETED)
+        .reduce((sum, r) => sum + Number(r.amount), 0);
+      const pendingRefunded = (invoice.refunds || [])
+        .filter((r) => r.status === RefundStatus.PENDING)
+        .reduce((sum, r) => sum + Number(r.amount), 0);
+
+      if (pendingRefunded > 0) {
+        throw new AppError(
+          `Cannot cancel invoice while a pending refund of ${pendingRefunded.toLocaleString('en-US')} FCFA awaits confirmation`,
+          HTTP_STATUS.BAD_REQUEST
+        );
+      }
+
+      const unrefundedPaidBalance = Math.max(0, Number((paidAmount - completedRefunded).toFixed(2)));
+      if (unrefundedPaidBalance > 0) {
+        throw new AppError(
+          `Cannot cancel a paid invoice with an unrefunded balance (${unrefundedPaidBalance.toLocaleString('en-US')} FCFA). Please issue a customer refund first or use Refund & Cancel.`,
+          HTTP_STATUS.BAD_REQUEST
+        );
+      }
+
+      const now = new Date();
+      const isAlreadyFullyRefunded = paidAmount > 0 && completedRefunded >= paidAmount;
+
+      // For unpaid invoices, restore deducted retail product stock
+      if (!isAlreadyFullyRefunded && invoice.items && invoice.items.length > 0) {
+        for (const item of invoice.items) {
+          if (item.itemType === InvoiceItemType.RETAIL_PRODUCT && item.retailProductId && item.quantity > 0) {
+            await tx.retailProduct.update({
+              where: { id: item.retailProductId },
+              data: {
+                quantity: { increment: item.quantity },
+              },
+            });
+          }
+        }
+      }
+
+      await tx.invoice.update({
+        where: { id: invoice.id },
+        data: {
+          status: isAlreadyFullyRefunded ? InvoiceStatus.REFUNDED : InvoiceStatus.CANCELLED,
+          cancelledAt: now,
+          cancelledById: authUser.id,
+          cancellationReason: reason,
+        },
+      });
+
+      await commissionsService.reverseCommissionsOnRefundOrCancel(
+        {
+          invoiceId: invoice.id,
+          isPartial: false,
+          keepRatio: 0,
+          reason,
+          performedById: authUser.id,
+        },
+        tx
+      );
+
+      if (invoice.clientId) {
+        await tx.clientHistory.create({
+          data: {
+            clientId: invoice.clientId,
+            action: 'INVOICE_CANCELLED',
+            details: `Invoice ${invoice.invoiceNumber} cancelled by Manager. Reason: ${reason}`,
+            performedBy: authUser.id,
+          },
+        });
+      }
+
+      logger.info(`[InvoicesService] Invoice ${invoice.invoiceNumber} cancelled by Manager ${authUser.id}: ${reason}`);
+    });
+
+    return this.getInvoiceById(id, authUser);
+  }
+
+  /**
+   * Manager-only: Record a customer refund (full or partial) on a paid invoice.
+   * Uses row-level locking (FOR UPDATE) inside a transaction to prevent over-refunds & concurrent duplicates.
+   * Explicitly records refundType = MANUAL (no automated payment gateway refund is triggered).
+   * Pending/Failed refund records do NOT mutate invoice/payment status or revenue totals.
+   */
+  async createRefund(invoiceId: string, data: CreateRefundInput, authUser: AuthContextUser) {
+    if (String(authUser.role).toUpperCase() !== 'MANAGER') {
+      throw new AppError('Only Managers are authorized to issue customer refunds', HTTP_STATUS.FORBIDDEN);
+    }
+
+    const reason = (data.reason || '').trim();
+    if (reason.length < 3) {
+      throw new AppError('Refund reason is required (minimum 3 characters)', HTTP_STATUS.BAD_REQUEST);
+    }
+
+    const requestedAmount = Number(Number(data.amount).toFixed(2));
+    if (!Number.isFinite(requestedAmount) || requestedAmount <= 0) {
+      throw new AppError('Refund amount must be greater than zero', HTTP_STATUS.BAD_REQUEST);
+    }
+
+    const targetStatus: RefundStatus = data.status || RefundStatus.COMPLETED;
+    const MAX_RETRIES = 4;
+
+    for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+      try {
+        const createdRefund = await prisma.$transaction(async (tx) => {
+          // Lock invoice row so concurrent refund requests serialize cleanly
+          const lockedRows: any[] = await tx.$queryRaw`SELECT id FROM invoice WHERE id = ${invoiceId} FOR UPDATE`;
+          if (!lockedRows || lockedRows.length === 0) {
+            throw new AppError('Invoice not found', HTTP_STATUS.NOT_FOUND);
+          }
+
+          const invoice = await tx.invoice.findUnique({
+            where: { id: invoiceId },
+            include: {
+              payments: { orderBy: { paidAt: 'asc' } },
+              refunds: true,
+            },
+          });
+
+          if (!invoice) {
+            throw new AppError('Invoice not found', HTTP_STATUS.NOT_FOUND);
+          }
+
+          if (
+            invoice.status === InvoiceStatus.DRAFT ||
+            invoice.status === InvoiceStatus.PENDING_PAYMENT ||
+            invoice.status === InvoiceStatus.CANCELLED
+          ) {
+            throw new AppError(
+              `Cannot issue a refund for an invoice with status ${invoice.status}`,
+              HTTP_STATUS.BAD_REQUEST
+            );
+          }
+
+          const validPayments = (invoice.payments || []).filter((p) => p.status !== PaymentStatus.FAILED);
+          const paidAmount = validPayments.reduce((sum, p) => sum + Number(p.amount), 0);
+
+          if (paidAmount <= 0) {
+            throw new AppError('No completed payment found on this invoice to refund', HTTP_STATUS.BAD_REQUEST);
+          }
+
+          const completedRefunded = (invoice.refunds || [])
+            .filter((r) => r.status === RefundStatus.COMPLETED)
+            .reduce((sum, r) => sum + Number(r.amount), 0);
+          const pendingRefunded = (invoice.refunds || [])
+            .filter((r) => r.status === RefundStatus.PENDING)
+            .reduce((sum, r) => sum + Number(r.amount), 0);
+          const remainingRefundable = Math.max(
+            0,
+            Number((paidAmount - completedRefunded - pendingRefunded).toFixed(2))
+          );
+
+          if (remainingRefundable <= 0) {
+            throw new AppError(
+              'Invoice has already been fully refunded (or has pending refunds covering the full paid amount)',
+              HTTP_STATUS.BAD_REQUEST
+            );
+          }
+
+          if (requestedAmount > remainingRefundable) {
+            throw new AppError(
+              `Refund amount (${requestedAmount.toLocaleString('en-US')} FCFA) exceeds remaining refundable amount (${remainingRefundable.toLocaleString('en-US')} FCFA)`,
+              HTTP_STATUS.BAD_REQUEST
+            );
+          }
+
+          const refundMethod: PaymentMethod =
+            data.refundMethod || validPayments[0]?.paymentMethod || PaymentMethod.CASH;
+          const reference = await this.generateRefundReference(tx, attempt);
+          const now = new Date();
+
+          const refund = await tx.invoiceRefund.create({
+            data: {
+              invoiceId: invoice.id,
+              reference,
+              amount: new Prisma.Decimal(requestedAmount),
+              refundMethod,
+              refundType: RefundType.MANUAL,
+              status: targetStatus,
+              reason,
+              notes: data.notes ? data.notes.trim() : null,
+              failureReason:
+                targetStatus === RefundStatus.FAILED
+                  ? (data.failureReason || 'Manual refund attempt marked failed').trim()
+                  : null,
+              processedById: authUser.id,
+              refundedAt: targetStatus === RefundStatus.COMPLETED ? now : null,
+            },
+            include: {
+              processedBy: {
+                select: { id: true, email: true, staffProfile: { select: { name: true } } },
+              },
+            },
+          });
+
+          // ONLY apply financial & status mutations when refund status is COMPLETED
+          if (targetStatus === RefundStatus.COMPLETED) {
+            const newCompletedRefunded = Number((completedRefunded + requestedAmount).toFixed(2));
+            const isFullRefund = newCompletedRefunded >= paidAmount;
+
+            await tx.invoice.update({
+              where: { id: invoice.id },
+              data: {
+                refundedAmount: new Prisma.Decimal(newCompletedRefunded),
+                status: isFullRefund ? InvoiceStatus.REFUNDED : InvoiceStatus.PARTIALLY_REFUNDED,
+                ...(data.cancelInvoice && isFullRefund && !invoice.cancelledAt
+                  ? {
+                      cancelledAt: now,
+                      cancelledById: authUser.id,
+                      cancellationReason: reason,
+                    }
+                  : {}),
+              },
+            });
+
+            await tx.payment.updateMany({
+              where: {
+                invoiceId: invoice.id,
+                status: { not: PaymentStatus.FAILED },
+              },
+              data: {
+                status: isFullRefund ? PaymentStatus.REFUNDED : PaymentStatus.PARTIALLY_REFUNDED,
+              },
+            });
+
+            // Reverse any associated influencer commission (full or proportional)
+            await influencersService.reverseCommissionOnRefund(
+              {
+                invoiceId: invoice.id,
+                isPartial: !isFullRefund,
+                refundedAmount: requestedAmount,
+                totalInvoiceAmount: paidAmount,
+                reason,
+              },
+              tx
+            );
+
+            // Reverse or proportionally scale technician & employee commissions
+            const remainingBeforeThis = Math.max(1, paidAmount - completedRefunded);
+            const remainingAfterThis = Math.max(0, paidAmount - newCompletedRefunded);
+            await commissionsService.reverseCommissionsOnRefundOrCancel(
+              {
+                invoiceId: invoice.id,
+                isPartial: !isFullRefund,
+                keepRatio: isFullRefund ? 0 : remainingAfterThis / remainingBeforeThis,
+                reason,
+                performedById: authUser.id,
+              },
+              tx
+            );
+
+            if (invoice.clientId) {
+              await tx.clientHistory.create({
+                data: {
+                  clientId: invoice.clientId,
+                  action: isFullRefund ? 'INVOICE_REFUNDED' : 'INVOICE_PARTIALLY_REFUNDED',
+                  details: `Manual refund ${reference} of ${requestedAmount.toLocaleString('en-US')} FCFA (${refundMethod}) recorded for Invoice ${invoice.invoiceNumber}. Reason: ${reason}`,
+                  performedBy: authUser.id,
+                },
+              });
+            }
+          } else if (invoice.clientId) {
+            await tx.clientHistory.create({
+              data: {
+                clientId: invoice.clientId,
+                action:
+                  targetStatus === RefundStatus.FAILED
+                    ? 'INVOICE_REFUND_FAILED'
+                    : 'INVOICE_REFUND_PENDING',
+                details: `Refund ${reference} (${targetStatus}) of ${requestedAmount.toLocaleString('en-US')} FCFA for Invoice ${invoice.invoiceNumber}. Reason: ${reason}`,
+                performedBy: authUser.id,
+              },
+            });
+          }
+
+          logger.info(
+            `[InvoicesService] Refund ${reference} (${targetStatus}, MANUAL, ${requestedAmount} FCFA) created for ${invoice.invoiceNumber} by Manager ${authUser.id}`
+          );
+
+          return {
+            ...refund,
+            amount: Number(refund.amount),
+            processedByName: refund.processedBy?.staffProfile?.name || refund.processedBy?.email || null,
+          };
+        });
+
+        const updatedInvoice = await this.getInvoiceById(invoiceId, authUser);
+        return {
+          refund: createdRefund,
+          invoice: updatedInvoice,
+        };
+      } catch (err: any) {
+        if (err?.code === 'P2002' && attempt < MAX_RETRIES - 1) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw new AppError('Failed to generate unique refund reference', HTTP_STATUS.INTERNAL_SERVER_ERROR);
+  }
+
+  /**
+   * Manager-only: Transition a PENDING refund to COMPLETED or FAILED atomically.
+   */
+  async updateRefundStatus(
+    invoiceId: string,
+    refundId: string,
+    data: UpdateRefundStatusInput,
+    authUser: AuthContextUser
+  ) {
+    if (String(authUser.role).toUpperCase() !== 'MANAGER') {
+      throw new AppError('Only Managers are authorized to update refund status', HTTP_STATUS.FORBIDDEN);
+    }
+
+    const updatedRefund = await prisma.$transaction(async (tx) => {
+      const lockedRows: any[] = await tx.$queryRaw`SELECT id FROM invoice WHERE id = ${invoiceId} FOR UPDATE`;
+      if (!lockedRows || lockedRows.length === 0) {
+        throw new AppError('Invoice not found', HTTP_STATUS.NOT_FOUND);
+      }
+
+      const invoice = await tx.invoice.findUnique({
+        where: { id: invoiceId },
+        include: {
+          payments: true,
+          refunds: true,
+        },
+      });
+
+      if (!invoice) {
+        throw new AppError('Invoice not found', HTTP_STATUS.NOT_FOUND);
+      }
+
+      const refund = (invoice.refunds || []).find((r) => r.id === refundId);
+      if (!refund) {
+        throw new AppError('Refund record not found on this invoice', HTTP_STATUS.NOT_FOUND);
+      }
+
+      if (refund.status !== RefundStatus.PENDING) {
+        throw new AppError(
+          `Cannot modify refund ${refund.reference} because its status is already ${refund.status}`,
+          HTTP_STATUS.BAD_REQUEST
+        );
+      }
+
+      const now = new Date();
+      const refundAmt = Number(refund.amount);
+
+      if (data.status === 'FAILED') {
+        const saved = await tx.invoiceRefund.update({
+          where: { id: refund.id },
+          data: {
+            status: RefundStatus.FAILED,
+            failureReason: (data.failureReason || 'Marked failed by Manager').trim(),
+            notes: data.notes !== undefined ? (data.notes ? data.notes.trim() : null) : refund.notes,
+          },
+          include: {
+            processedBy: {
+              select: { id: true, email: true, staffProfile: { select: { name: true } } },
+            },
+          },
+        });
+
+        if (invoice.clientId) {
+          await tx.clientHistory.create({
+            data: {
+              clientId: invoice.clientId,
+              action: 'INVOICE_REFUND_FAILED',
+              details: `Pending refund ${refund.reference} of ${refundAmt.toLocaleString('en-US')} FCFA for Invoice ${invoice.invoiceNumber} marked FAILED. Invoice payment status unchanged.`,
+              performedBy: authUser.id,
+            },
+          });
+        }
+
+        return {
+          ...saved,
+          amount: Number(saved.amount),
+          processedByName: saved.processedBy?.staffProfile?.name || saved.processedBy?.email || null,
+        };
+      }
+
+      // Transition PENDING -> COMPLETED
+      const validPayments = (invoice.payments || []).filter((p) => p.status !== PaymentStatus.FAILED);
+      const paidAmount = validPayments.reduce((sum, p) => sum + Number(p.amount), 0);
+      const completedRefunded = (invoice.refunds || [])
+        .filter((r) => r.status === RefundStatus.COMPLETED)
+        .reduce((sum, r) => sum + Number(r.amount), 0);
+
+      if (completedRefunded + refundAmt > paidAmount) {
+        throw new AppError(
+          `Completing this refund (${refundAmt.toLocaleString('en-US')} FCFA) would exceed the paid amount (${paidAmount.toLocaleString('en-US')} FCFA)`,
+          HTTP_STATUS.BAD_REQUEST
+        );
+      }
+
+      const saved = await tx.invoiceRefund.update({
+        where: { id: refund.id },
+        data: {
+          status: RefundStatus.COMPLETED,
+          refundedAt: now,
+          notes: data.notes !== undefined ? (data.notes ? data.notes.trim() : null) : refund.notes,
+        },
+        include: {
+          processedBy: {
+            select: { id: true, email: true, staffProfile: { select: { name: true } } },
+          },
+        },
+      });
+
+      const newCompletedRefunded = Number((completedRefunded + refundAmt).toFixed(2));
+      const isFullRefund = newCompletedRefunded >= paidAmount;
+
+      await tx.invoice.update({
+        where: { id: invoice.id },
+        data: {
+          refundedAmount: new Prisma.Decimal(newCompletedRefunded),
+          status: isFullRefund ? InvoiceStatus.REFUNDED : InvoiceStatus.PARTIALLY_REFUNDED,
+          ...(data.cancelInvoice && isFullRefund && !invoice.cancelledAt
+            ? {
+                cancelledAt: now,
+                cancelledById: authUser.id,
+                cancellationReason: refund.reason,
+              }
+            : {}),
+        },
+      });
+
+      await tx.payment.updateMany({
+        where: {
+          invoiceId: invoice.id,
+          status: { not: PaymentStatus.FAILED },
+        },
+        data: {
+          status: isFullRefund ? PaymentStatus.REFUNDED : PaymentStatus.PARTIALLY_REFUNDED,
+        },
+      });
+
+      await influencersService.reverseCommissionOnRefund(
+        {
+          invoiceId: invoice.id,
+          isPartial: !isFullRefund,
+          refundedAmount: refundAmt,
+          totalInvoiceAmount: paidAmount,
+          reason: refund.reason,
+        },
+        tx
+      );
+
+      const remainingBeforeThis = Math.max(1, paidAmount - completedRefunded);
+      const remainingAfterThis = Math.max(0, paidAmount - newCompletedRefunded);
+      await commissionsService.reverseCommissionsOnRefundOrCancel(
+        {
+          invoiceId: invoice.id,
+          isPartial: !isFullRefund,
+          keepRatio: isFullRefund ? 0 : remainingAfterThis / remainingBeforeThis,
+          reason: refund.reason,
+          performedById: authUser.id,
+        },
+        tx
+      );
+
+      if (invoice.clientId) {
+        await tx.clientHistory.create({
+          data: {
+            clientId: invoice.clientId,
+            action: isFullRefund ? 'INVOICE_REFUNDED' : 'INVOICE_PARTIALLY_REFUNDED',
+            details: `Pending refund ${refund.reference} of ${refundAmt.toLocaleString('en-US')} FCFA confirmed COMPLETED for Invoice ${invoice.invoiceNumber}.`,
+            performedBy: authUser.id,
+          },
+        });
+      }
+
+      return {
+        ...saved,
+        amount: Number(saved.amount),
+        processedByName: saved.processedBy?.staffProfile?.name || saved.processedBy?.email || null,
+      };
+    });
+
+    const updatedInvoice = await this.getInvoiceById(invoiceId, authUser);
+    return {
+      refund: updatedRefund,
+      invoice: updatedInvoice,
+    };
+  }
+
+  /**
+   * Get refund history and refundable summary for a single invoice
+   */
+  async getInvoiceRefunds(invoiceId: string) {
+    const invoice = await prisma.invoice.findUnique({
+      where: { id: invoiceId },
+      include: {
+        payments: true,
+        refunds: {
+          include: {
+            processedBy: {
+              select: { id: true, email: true, staffProfile: { select: { name: true } } },
+            },
+          },
+          orderBy: { createdAt: 'desc' },
+        },
+      },
+    });
+
+    if (!invoice) {
+      throw new AppError('Invoice not found', HTTP_STATUS.NOT_FOUND);
+    }
+
+    const validPayments = (invoice.payments || []).filter((p) => p.status !== PaymentStatus.FAILED);
+    const paidAmount = validPayments.reduce((sum, p) => sum + Number(p.amount), 0);
+    const completedRefunded = (invoice.refunds || [])
+      .filter((r) => r.status === RefundStatus.COMPLETED)
+      .reduce((sum, r) => sum + Number(r.amount), 0);
+    const pendingRefunded = (invoice.refunds || [])
+      .filter((r) => r.status === RefundStatus.PENDING)
+      .reduce((sum, r) => sum + Number(r.amount), 0);
+    const remainingRefundable = Math.max(
+      0,
+      Number((paidAmount - completedRefunded - pendingRefunded).toFixed(2))
+    );
+
+    return {
+      summary: {
+        invoiceId: invoice.id,
+        invoiceNumber: invoice.invoiceNumber,
+        invoiceStatus: invoice.status,
+        originalAmount: Number(invoice.total),
+        paidAmount,
+        refundedAmount: completedRefunded,
+        pendingRefundAmount: pendingRefunded,
+        remainingRefundableAmount: remainingRefundable,
+        refundMode: 'MANUAL',
+      },
+      refunds: (invoice.refunds || []).map((r) => ({
+        ...r,
+        amount: Number(r.amount),
+        processedByName: r.processedBy?.staffProfile?.name || r.processedBy?.email || null,
+      })),
+    };
+  }
+
+  /**
+   * Manager-only: Paginated global refund history for financial reports & audit
+   */
+  async getAllRefunds(query: RefundQueryFilter) {
+    const page = Math.max(1, parseInt(String(query.page || 1), 10));
+    const limit = Math.max(1, Math.min(200, parseInt(String(query.limit || 50), 10)));
+    const skip = (page - 1) * limit;
+
+    const where: any = {};
+    if (query.invoiceId) where.invoiceId = query.invoiceId;
+    if (query.status) where.status = query.status;
+
+    const [total, refunds] = await Promise.all([
+      prisma.invoiceRefund.count({ where }),
+      prisma.invoiceRefund.findMany({
+        where,
+        skip,
+        take: limit,
+        orderBy: { createdAt: 'desc' },
+        include: {
+          invoice: {
+            select: {
+              id: true,
+              invoiceNumber: true,
+              total: true,
+              status: true,
+              clientName: true,
+              client: { select: { id: true, name: true, phone: true } },
+            },
+          },
+          processedBy: {
+            select: { id: true, email: true, staffProfile: { select: { name: true } } },
+          },
+        },
+      }),
+    ]);
+
+    return {
+      refunds: refunds.map((r) => ({
+        ...r,
+        amount: Number(r.amount),
+        processedByName: r.processedBy?.staffProfile?.name || r.processedBy?.email || null,
+        clientName: r.invoice?.client?.name || r.invoice?.clientName || 'Walk in',
+        invoiceNumber: r.invoice?.invoiceNumber || null,
+      })),
+      pagination: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+      },
+    };
   }
 }
 

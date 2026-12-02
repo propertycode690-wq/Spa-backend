@@ -12,6 +12,7 @@ const database_1 = __importDefault(require("../../config/database"));
 const errorHandler_1 = require("../../middleware/errorHandler");
 const constants_1 = require("../../config/constants");
 const whatsapp_service_1 = require("../whatsapp/whatsapp.service");
+const clientClassification_service_1 = require("../clients/clientClassification.service");
 const logger_1 = require("../../utils/logger");
 class PaymentsService {
     async recordPayment(data, authUser) {
@@ -26,14 +27,26 @@ class PaymentsService {
         if (!invoice) {
             throw new errorHandler_1.AppError('Invoice not found', constants_1.HTTP_STATUS.NOT_FOUND);
         }
-        // 2. Reject if invoice is already fully paid
+        // 2. Reject if invoice is cancelled, refunded, or already fully paid
+        if (invoice.status === client_1.InvoiceStatus.CANCELLED) {
+            throw new errorHandler_1.AppError('Cannot record payment for a CANCELLED invoice', constants_1.HTTP_STATUS.BAD_REQUEST);
+        }
+        if (invoice.status === client_1.InvoiceStatus.REFUNDED ||
+            invoice.status === client_1.InvoiceStatus.PARTIALLY_REFUNDED) {
+            throw new errorHandler_1.AppError('Cannot record payment for a refunded invoice', constants_1.HTTP_STATUS.BAD_REQUEST);
+        }
         if (invoice.status === client_1.InvoiceStatus.PAID) {
             throw new errorHandler_1.AppError('Invoice is already fully paid', constants_1.HTTP_STATUS.BAD_REQUEST);
         }
-        // 3. Calculate paid amount and remaining amount
-        const paidSoFar = invoice.payments.reduce((sum, p) => sum + Number(p.amount), 0);
+        // 3. Calculate paid amount and remaining amount (excluding FAILED payments)
+        const paidSoFar = invoice.payments
+            .filter((p) => p.status !== client_1.PaymentStatus.FAILED)
+            .reduce((sum, p) => sum + Number(p.amount), 0);
         const remainingAmount = Math.max(0, Number(invoice.total) - paidSoFar);
-        // 4. Overpayment check: Reject if payment exceeds remaining balance
+        // 4. Amount & Overpayment checks
+        if (remainingAmount > 0 && data.amount <= 0) {
+            throw new errorHandler_1.AppError('Payment amount must be greater than zero', constants_1.HTTP_STATUS.BAD_REQUEST);
+        }
         if (data.amount > remainingAmount) {
             throw new errorHandler_1.AppError(`Payment amount (${data.amount} FCFA) exceeds remaining balance (${remainingAmount} FCFA)`, constants_1.HTTP_STATUS.BAD_REQUEST);
         }
@@ -115,6 +128,10 @@ class PaymentsService {
                 });
             });
         }
+        // Re-evaluate client classification after full payment commits (non-blocking)
+        if (isFullyPaid && invoice.clientId) {
+            clientClassification_service_1.clientClassificationService.triggerAsyncClassification(invoice.clientId, 'payments.recordPayment');
+        }
         return {
             payment: result,
             invoiceSummary: {
@@ -145,7 +162,14 @@ class PaymentsService {
                 orderBy: { paidAt: 'desc' },
                 include: {
                     invoice: {
-                        select: { id: true, invoiceNumber: true, total: true, status: true, clientId: true },
+                        select: {
+                            id: true,
+                            invoiceNumber: true,
+                            total: true,
+                            refundedAmount: true,
+                            status: true,
+                            clientId: true,
+                        },
                     },
                     receivedBy: {
                         select: { id: true, email: true, staffProfile: { select: { name: true } } },

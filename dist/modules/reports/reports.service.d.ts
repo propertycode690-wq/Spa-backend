@@ -1,7 +1,11 @@
 import { DateRangeQuery, ParsedDateRange, AuthContextUser, DashboardSummaryResponse, RevenueReportResponse, AppointmentAnalyticsResponse, TopServicesResponse, TechnicianPerformanceResponse, StockConsumptionReportResponse, CustomerAnalyticsResponse, ServicePerformanceResponse } from './reports.types';
 export declare class ReportsService {
     /**
-     * Helper to resolve and parse date range from query parameters.
+     * Helper to parse a YYYY-MM-DD calendar date in Africa/Douala (UTC+1, no DST).
+     */
+    private parseDoualaDateBounds;
+    /**
+     * Helper to resolve and parse date range from query parameters (Africa/Douala WAT).
      */
     parseDateRange(query: DateRangeQuery): ParsedDateRange;
     /**

@@ -136,6 +136,71 @@ class CommissionsService {
         }
     }
     /**
+     * Reverses or proportionally scales TechnicianCommission & EmployeeCommission records
+     * when an invoice is cancelled or refunded (full or partial).
+     */
+    async reverseCommissionsOnRefundOrCancel(input, tx) {
+        const db = tx || database_1.default;
+        const keepRatio = input.isPartial
+            ? Math.max(0, Math.min(1, Number(input.keepRatio ?? 1)))
+            : 0;
+        const techCommissions = await db.technicianCommission.findMany({
+            where: { invoiceId: input.invoiceId },
+        });
+        for (const tc of techCommissions) {
+            const prevTotal = Number(tc.totalCommission || 0);
+            const prevBase = Number(tc.baseCommission || 0);
+            const prevDeduction = Number(tc.referralDeduction || 0);
+            const prevBonus = Number(tc.bonusAmount || 0);
+            if (prevTotal === 0 && prevBase === 0 && keepRatio === 0) {
+                continue;
+            }
+            const newBase = keepRatio === 0 ? 0 : Math.round(prevBase * keepRatio * 100) / 100;
+            const newDeduction = keepRatio === 0 ? 0 : Math.round(prevDeduction * keepRatio * 100) / 100;
+            const newBonus = keepRatio === 0 ? 0 : Math.round(prevBonus * keepRatio * 100) / 100;
+            const newTotal = keepRatio === 0 ? 0 : Math.max(0, Math.round((newBase - newDeduction + newBonus) * 100) / 100);
+            const reasonText = (input.reason || 'Invoice cancelled / refunded').trim();
+            await db.technicianCommission.update({
+                where: { id: tc.id },
+                data: {
+                    baseCommission: new client_1.Prisma.Decimal(newBase),
+                    referralDeduction: new client_1.Prisma.Decimal(newDeduction),
+                    bonusAmount: new client_1.Prisma.Decimal(newBonus),
+                    totalCommission: new client_1.Prisma.Decimal(newTotal),
+                    status: client_1.CommissionStatus.ADJUSTED,
+                    notes: `${tc.notes ? tc.notes + ' | ' : ''}${keepRatio === 0 ? 'Reversed' : 'Scaled'} on refund/cancel: ${reasonText}`,
+                },
+            });
+            await db.commissionActivity.create({
+                data: {
+                    technicianCommissionId: tc.id,
+                    type: client_1.CommissionActivityType.ADJUSTED,
+                    amount: new client_1.Prisma.Decimal(Math.round((newTotal - prevTotal) * 100) / 100),
+                    previousTotal: new client_1.Prisma.Decimal(prevTotal),
+                    newTotal: new client_1.Prisma.Decimal(newTotal),
+                    reason: `${keepRatio === 0 ? 'Reversed' : 'Proportionally adjusted'} due to invoice refund/cancellation: ${reasonText}`,
+                    performedById: input.performedById || null,
+                },
+            });
+        }
+        const empCommissions = await db.employeeCommission.findMany({
+            where: { invoiceId: input.invoiceId },
+        });
+        for (const ec of empCommissions) {
+            const prevAmt = Number(ec.amount || 0);
+            if (prevAmt === 0 && keepRatio === 0)
+                continue;
+            const newAmt = keepRatio === 0 ? 0 : Math.round(prevAmt * keepRatio * 100) / 100;
+            await db.employeeCommission.update({
+                where: { id: ec.id },
+                data: {
+                    amount: new client_1.Prisma.Decimal(newAmt),
+                    status: client_1.CommissionStatus.ADJUSTED,
+                },
+            });
+        }
+    }
+    /**
      * Generates EmployeeCommission for the employee / marketer who introduced the client.
      * - Looks up client.introducedByEmployeeId from the invoice's client.
      * - For MARKETER:
@@ -281,7 +346,12 @@ class CommissionsService {
         const page = Math.max(1, parseInt(String(query.page || 1), 10));
         const limit = Math.max(1, Math.min(100, parseInt(String(query.limit || 20), 10)));
         const skip = (page - 1) * limit;
-        const where = {};
+        const where = {
+            invoice: {
+                status: { notIn: [client_1.InvoiceStatus.CANCELLED, client_1.InvoiceStatus.REFUNDED] },
+                cancelledAt: null,
+            },
+        };
         // RBAC: Technician can ONLY view their own commissions; Marketer views commissions linked to their referrals
         if (authUser.role === 'TECHNICIAN') {
             where.technicianId = authUser.id;
@@ -704,60 +774,107 @@ class CommissionsService {
             ? staff.staffProfile.specialties
             : [];
         const isMarketer = staff.role?.name === 'MARKETER' || specs.some((s) => String(s).toLowerCase() === 'marketer');
-        // 1. Compute Individual MTD Sales
+        // 1. Compute Individual MTD Sales (active PAID & PARTIALLY_REFUNDED invoices in the period month, excluding CANCELLED/REFUNDED)
+        const activeInvoiceWhere = {
+            status: { in: [client_1.InvoiceStatus.PAID, client_1.InvoiceStatus.PARTIALLY_REFUNDED] },
+            cancelledAt: null,
+            date: { gte: startOfMonth, lte: endOfMonth },
+        };
+        const getInvoiceNetFactor = (inv) => {
+            if (!inv)
+                return 1;
+            if (inv.status === client_1.InvoiceStatus.CANCELLED || inv.status === client_1.InvoiceStatus.REFUNDED)
+                return 0;
+            if (inv.status !== client_1.InvoiceStatus.PARTIALLY_REFUNDED)
+                return 1;
+            const validPaid = (inv.payments || [])
+                .filter((p) => p.status !== 'FAILED')
+                .reduce((s, p) => s + Number(p.amount || 0), 0);
+            const basePaid = validPaid > 0 ? validPaid : Number(inv.total || 0);
+            const refunded = Number(inv.refundedAmount || 0);
+            if (basePaid <= 0)
+                return 1;
+            return Math.max(0, Math.min(1, (basePaid - refunded) / basePaid));
+        };
         let mtdSales = 0;
+        const mtdServiceItems = [];
         if (isMarketer) {
-            // Marketer: compute sales from all paid invoices of clients introduced by this marketer
+            // Marketer: compute sales from all active paid invoices of clients introduced by this marketer
             const referredInvoices = await database_1.default.invoice.findMany({
                 where: {
+                    ...activeInvoiceWhere,
                     client: {
                         introducedByEmployeeId: staff.id,
                     },
-                    status: client_1.InvoiceStatus.PAID,
-                    createdAt: { gte: startOfMonth, lte: endOfMonth },
                 },
                 include: {
+                    payments: { select: { amount: true, status: true } },
                     items: {
                         where: { itemType: client_1.InvoiceItemType.SERVICE },
                     },
                 },
             });
             for (const inv of referredInvoices) {
+                const factor = getInvoiceNetFactor(inv);
                 for (const it of inv.items) {
-                    mtdSales += Number(it.price) * it.quantity;
+                    const itemAmt = Number(it.price) * (it.quantity || 1) * factor;
+                    mtdSales += itemAmt;
                 }
             }
         }
         else {
-            // Technician: compute sales performed by this technician
+            // Technician: compute sales performed by this technician (includes linked appointmentService fallback)
             const mtdItems = await database_1.default.invoiceItem.findMany({
                 where: {
-                    technicianId: staff.id,
                     itemType: client_1.InvoiceItemType.SERVICE,
+                    OR: [
+                        { technicianId: staff.id },
+                        { technicianId: null, appointmentService: { technicianId: staff.id } },
+                    ],
+                    invoice: activeInvoiceWhere,
+                },
+                include: {
                     invoice: {
-                        status: client_1.InvoiceStatus.PAID,
-                        createdAt: { gte: startOfMonth, lte: endOfMonth },
+                        select: {
+                            id: true,
+                            status: true,
+                            total: true,
+                            refundedAmount: true,
+                            payments: { select: { amount: true, status: true } },
+                        },
                     },
                 },
             });
             for (const it of mtdItems) {
-                mtdSales += Number(it.price) * it.quantity;
+                const factor = getInvoiceNetFactor(it.invoice);
+                const itemAmt = Number(it.price) * (it.quantity || 1) * factor;
+                mtdSales += itemAmt;
+                mtdServiceItems.push({ invoiceId: it.invoiceId, effectiveTotal: itemAmt });
             }
         }
+        mtdSales = Math.round(mtdSales * 100) / 100;
         // 2. Compute Total Spa MTD Sales
         const allSpaItems = await database_1.default.invoiceItem.findMany({
             where: {
                 itemType: client_1.InvoiceItemType.SERVICE,
+                invoice: activeInvoiceWhere,
+            },
+            include: {
                 invoice: {
-                    status: client_1.InvoiceStatus.PAID,
-                    createdAt: { gte: startOfMonth, lte: endOfMonth },
+                    select: {
+                        status: true,
+                        total: true,
+                        refundedAmount: true,
+                        payments: { select: { amount: true, status: true } },
+                    },
                 },
             },
         });
         let spaTotalSales = 0;
         for (const it of allSpaItems) {
-            spaTotalSales += Number(it.price) * it.quantity;
+            spaTotalSales += Number(it.price) * (it.quantity || 1) * getInvoiceNetFactor(it.invoice);
         }
+        spaTotalSales = Math.round(spaTotalSales * 100) / 100;
         // 3. Evaluate target qualifying revenue
         const qualifyingRevenue = targetScope === 'SPA_TOTAL' ? spaTotalSales : mtdSales;
         const isTargetMet = monthlyTarget > 0 && qualifyingRevenue >= monthlyTarget;
@@ -773,7 +890,7 @@ class CommissionsService {
             const empCommissions = await database_1.default.employeeCommission.findMany({
                 where: {
                     employeeId: staff.id,
-                    createdAt: { gte: startOfMonth, lte: endOfMonth },
+                    invoice: activeInvoiceWhere,
                 },
             });
             for (const ec of empCommissions) {
@@ -790,12 +907,23 @@ class CommissionsService {
             const techCommissions = await database_1.default.technicianCommission.findMany({
                 where: {
                     technicianId: staff.id,
-                    createdAt: { gte: startOfMonth, lte: endOfMonth },
+                    invoice: activeInvoiceWhere,
                 },
             });
+            const commissionedInvoiceIds = new Set();
             for (const tc of techCommissions) {
+                commissionedInvoiceIds.add(tc.invoiceId);
                 referralDeductionsTotal += Number(tc.referralDeduction || 0);
                 rawGrossCommission += Number(tc.baseCommission || 0);
+            }
+            // Add contract-rate commission for active paid invoices in the month that lack TechnicianCommission rows
+            if (commissionRate > 0 && mtdServiceItems.length > 0) {
+                const missingSales = mtdServiceItems
+                    .filter((item) => !commissionedInvoiceIds.has(item.invoiceId))
+                    .reduce((sum, item) => sum + item.effectiveTotal, 0);
+                if (missingSales > 0) {
+                    rawGrossCommission += Math.round(((missingSales * commissionRate) / 100) * 100) / 100;
+                }
             }
         }
         const grossCommissionAccumulated = rawGrossCommission > 0

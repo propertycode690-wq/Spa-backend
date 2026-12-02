@@ -98,6 +98,85 @@ class InvoicesController {
             next(error);
         }
     }
+    async cancelInvoice(req, res, next) {
+        try {
+            const id = getParamId(req, 'id');
+            const validated = invoices_validation_1.cancelInvoiceSchema.parse(req.body);
+            const authUser = req.user;
+            const invoice = await invoices_service_1.invoicesService.cancelInvoice(id, validated, authUser);
+            res.status(constants_1.HTTP_STATUS.OK).json({
+                success: true,
+                message: 'Invoice cancelled successfully',
+                data: invoice,
+            });
+        }
+        catch (error) {
+            next(error);
+        }
+    }
+    async createRefund(req, res, next) {
+        try {
+            const id = getParamId(req, 'id');
+            const validated = invoices_validation_1.createRefundSchema.parse(req.body);
+            const authUser = req.user;
+            const result = await invoices_service_1.invoicesService.createRefund(id, validated, authUser);
+            res.status(constants_1.HTTP_STATUS.CREATED).json({
+                success: true,
+                message: result.refund.status === 'COMPLETED'
+                    ? 'Customer refund recorded successfully'
+                    : result.refund.status === 'PENDING'
+                        ? 'Pending refund request created'
+                        : 'Failed refund attempt logged without modifying invoice payment status',
+                data: result,
+            });
+        }
+        catch (error) {
+            next(error);
+        }
+    }
+    async updateRefundStatus(req, res, next) {
+        try {
+            const id = getParamId(req, 'id');
+            const refundId = getParamId(req, 'refundId');
+            const validated = invoices_validation_1.updateRefundStatusSchema.parse(req.body);
+            const authUser = req.user;
+            const result = await invoices_service_1.invoicesService.updateRefundStatus(id, refundId, validated, authUser);
+            res.status(constants_1.HTTP_STATUS.OK).json({
+                success: true,
+                message: `Refund status updated to ${validated.status}`,
+                data: result,
+            });
+        }
+        catch (error) {
+            next(error);
+        }
+    }
+    async getInvoiceRefunds(req, res, next) {
+        try {
+            const id = getParamId(req, 'id');
+            const result = await invoices_service_1.invoicesService.getInvoiceRefunds(id);
+            res.status(constants_1.HTTP_STATUS.OK).json({
+                success: true,
+                data: result,
+            });
+        }
+        catch (error) {
+            next(error);
+        }
+    }
+    async getAllRefunds(req, res, next) {
+        try {
+            const query = invoices_validation_1.refundQuerySchema.parse(req.query);
+            const result = await invoices_service_1.invoicesService.getAllRefunds(query);
+            res.status(constants_1.HTTP_STATUS.OK).json({
+                success: true,
+                data: result,
+            });
+        }
+        catch (error) {
+            next(error);
+        }
+    }
     async getInvoicePdf(req, res, next) {
         try {
             const id = getParamId(req, 'id');

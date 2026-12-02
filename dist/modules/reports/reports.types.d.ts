@@ -23,6 +23,8 @@ export interface DashboardSummaryResponse {
     };
     cards: {
         totalRevenue: number;
+        grossRevenue?: number;
+        totalRefunded?: number;
         totalAppointments: number;
         completedServices: number;
         activeClients: number;
@@ -40,6 +42,9 @@ export interface RevenueReportResponse {
         endDate: string;
     };
     totalRevenue: number;
+    grossRevenue?: number;
+    totalRefunded?: number;
+    refundCount?: number;
     totalTransactions: number;
     paymentMethodBreakdown: Array<{
         method: PaymentMethod;
@@ -85,6 +90,21 @@ export interface TopServicesResponse {
     topByRevenue: TopServiceItem[];
     topByBookings: TopServiceItem[];
 }
+export interface TechnicianServiceDetailItem {
+    id: string;
+    source: 'APPOINTMENT' | 'INVOICE';
+    serviceName: string;
+    category: string | null;
+    clientName: string;
+    invoiceId: string | null;
+    invoiceNumber: string | null;
+    invoiceStatus: string | null;
+    quantity: number;
+    grossAmount: number;
+    netAmount: number;
+    commissionEarned?: number;
+    performedAt: string;
+}
 export interface TechnicianPerformanceItem {
     technicianId: string;
     technicianName: string;
@@ -94,6 +114,7 @@ export interface TechnicianPerformanceItem {
     revenueGenerated: number;
     commissionEarned?: number;
     averageTicket: number;
+    serviceDetails?: TechnicianServiceDetailItem[];
 }
 export interface TechnicianPerformanceResponse {
     period: ReportPeriod;

@@ -221,6 +221,17 @@ export function initWhatsAppScheduler(): void {
     'DAILY_CLOSE_BOSS'
   );
 
+  // 4b. Daily 10:00 (Africa/Douala): New Client 2nd Visit Offer (7d post first visit)
+  createGuardedJob(
+    'New Client Second Visit Offer',
+    '0 10 * * *',
+    async () => {
+      const result = await whatsappService.processNewClientSecondOffers();
+      logger.info('[WhatsApp Scheduler] New Client Second Visit Offers completed', result);
+    },
+    'NEW_CLIENT_SECOND_OFFER'
+  );
+
   // 5. Daily 00:00 (Midnight): Auto-purge WhatsApp message logs
   createGuardedJob(
     'Auto-Purge Old WhatsApp Logs',
@@ -237,31 +248,37 @@ export function initWhatsAppScheduler(): void {
     'PURGE_LOGS'
   );
 
-  // 6. Daily 09:00 (Africa/Douala): Holiday & Occasion Greetings Dispatch
+  // 6. Every 5 minutes (Africa/Douala): Holiday & Occasion Greetings Dispatch respecting individual holiday timings
   createGuardedJob(
     'Holiday & Occasion Greetings',
-    '0 9 * * *',
+    '*/5 * * * *',
     async () => {
       try {
         const now = new Date();
         const doualaStr = new Intl.DateTimeFormat('en-CA', {
-          timeZone: 'Africa/Douala',
+          timeZone: WHATSAPP_TIMEZONE,
           year: 'numeric',
           month: '2-digit',
           day: '2-digit',
         }).format(now);
+        const doualaTime = new Intl.DateTimeFormat('en-GB', {
+          timeZone: WHATSAPP_TIMEZONE,
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        }).format(now);
 
         const year = parseInt(doualaStr.split('-')[0], 10);
-        const todaysHolidays = holidayService.getHolidaysForDate(doualaStr);
+        const dueHolidays = holidayService.getHolidaysDueAt(doualaStr, doualaTime);
 
-        if (todaysHolidays.length === 0) {
-          logger.info(`[WhatsApp Scheduler] No active holidays found for today (${doualaStr})`);
+        if (dueHolidays.length === 0) {
           return;
         }
 
-        for (const h of todaysHolidays) {
-          logger.info(`[WhatsApp Scheduler] Dispatching greetings for holiday: ${h.name} (${h.code})`);
+        for (const h of dueHolidays) {
+          logger.info(`[WhatsApp Scheduler] Dispatching greetings for holiday: ${h.name} (${h.code}) at ${h.timing || '09:00'} ${WHATSAPP_TIMEZONE}`);
           const dispatchRes = await holidayService.dispatchHolidayGreetings(h.code, year);
+          holidayService.markHolidaySlotDispatched(doualaStr, h);
           logger.info(`[WhatsApp Scheduler] Completed holiday dispatch for ${h.name}:`, dispatchRes);
         }
       } catch (err: any) {
