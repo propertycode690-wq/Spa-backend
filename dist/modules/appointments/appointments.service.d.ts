@@ -57,7 +57,6 @@ export declare class AppointmentsService {
             technicianId: string;
             completedAt: Date | null;
         })[];
-    } & {
         id: string;
         createdAt: Date;
         updatedAt: Date;
@@ -73,7 +72,7 @@ export declare class AppointmentsService {
         createdById: string | null;
     }>;
     getAppointments(query: AppointmentQueryFilter, authUser: AuthContextUser): Promise<{
-        appointments: ({
+        appointments: {
             client: {
                 id: string;
                 phone: string;
@@ -114,7 +113,6 @@ export declare class AppointmentsService {
                 technicianId: string;
                 completedAt: Date | null;
             })[];
-        } & {
             id: string;
             createdAt: Date;
             updatedAt: Date;
@@ -128,7 +126,7 @@ export declare class AppointmentsService {
             lateMinutes: number | null;
             noShowReason: string | null;
             createdById: string | null;
-        })[];
+        }[];
         pagination: {
             total: number;
             page: number;
@@ -186,7 +184,6 @@ export declare class AppointmentsService {
             technicianId: string;
             completedAt: Date | null;
         })[];
-    } & {
         id: string;
         createdAt: Date;
         updatedAt: Date;
@@ -251,7 +248,6 @@ export declare class AppointmentsService {
             technicianId: string;
             completedAt: Date | null;
         })[];
-    } & {
         id: string;
         createdAt: Date;
         updatedAt: Date;
@@ -316,7 +312,6 @@ export declare class AppointmentsService {
             technicianId: string;
             completedAt: Date | null;
         })[];
-    } & {
         id: string;
         createdAt: Date;
         updatedAt: Date;
@@ -381,7 +376,6 @@ export declare class AppointmentsService {
             technicianId: string;
             completedAt: Date | null;
         })[];
-    } & {
         id: string;
         createdAt: Date;
         updatedAt: Date;

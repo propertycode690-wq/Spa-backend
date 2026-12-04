@@ -217,20 +217,22 @@ export class AppointmentsService {
         },
       });
 
-      // Create each AppointmentService
-      for (const item of data.services) {
-        const serviceObj = serviceMap.get(item.serviceId)!;
-        const assignedTechId = item.technicianId || data.mainTechnicianId;
-        const price = item.price !== undefined ? item.price : Number(serviceObj.price);
+      // Batch-create AppointmentService rows to minimize round-trips inside transaction
+      if (data.services.length > 0) {
+        await tx.appointmentService.createMany({
+          data: data.services.map((item) => {
+            const serviceObj = serviceMap.get(item.serviceId)!;
+            const assignedTechId = item.technicianId || data.mainTechnicianId;
+            const price = item.price !== undefined ? item.price : Number(serviceObj.price);
 
-        await tx.appointmentService.create({
-          data: {
-            appointmentId: appt.id,
-            serviceId: item.serviceId,
-            technicianId: assignedTechId,
-            price,
-            status: AppointmentServiceStatus.BOOKED,
-          },
+            return {
+              appointmentId: appt.id,
+              serviceId: item.serviceId,
+              technicianId: assignedTechId,
+              price,
+              status: AppointmentServiceStatus.BOOKED,
+            };
+          }),
         });
       }
 
@@ -245,7 +247,7 @@ export class AppointmentsService {
       });
 
       return appt;
-    });
+    }, { maxWait: 10000, timeout: 20000 });
 
     // 6. Send instant WhatsApp appointment confirmation to client via Meta-approved template
     // Fire-and-forget: don't block the response if WhatsApp dispatch fails
@@ -293,7 +295,13 @@ export class AppointmentsService {
     }
 
     if (query.date) {
-      where.appointmentDate = new Date(query.date + 'T12:00:00');
+      const cleanDate = String(query.date).includes('T')
+        ? String(query.date).split('T')[0]
+        : String(query.date).trim();
+      where.appointmentDate = {
+        gte: new Date(`${cleanDate}T00:00:00.000Z`),
+        lte: new Date(`${cleanDate}T23:59:59.999Z`),
+      };
     }
 
     if (query.status) {
@@ -304,7 +312,7 @@ export class AppointmentsService {
       where.clientId = query.clientId;
     }
 
-    const [total, appointments] = await Promise.all([
+    const [total, rawAppointments] = await Promise.all([
       prisma.appointment.count({ where }),
       prisma.appointment.findMany({
         where,
@@ -312,9 +320,6 @@ export class AppointmentsService {
         take: limit,
         orderBy: [{ appointmentDate: 'desc' }, { appointmentTime: 'asc' }],
         include: {
-          client: {
-            select: { id: true, name: true, phone: true, quartier: true },
-          },
           mainTechnician: {
             select: {
               id: true,
@@ -334,6 +339,26 @@ export class AppointmentsService {
       }),
     ]);
 
+    // Fetch clients separately so a deleted/orphaned client row never crashes the whole appointment list
+    const clientIds = Array.from(new Set(rawAppointments.map((a) => a.clientId).filter(Boolean)));
+    const clients = clientIds.length
+      ? await prisma.client.findMany({
+          where: { id: { in: clientIds } },
+          select: { id: true, name: true, phone: true, quartier: true },
+        })
+      : [];
+    const clientMap = new Map(clients.map((c) => [c.id, c]));
+
+    const appointments = rawAppointments.map((apt) => ({
+      ...apt,
+      client: clientMap.get(apt.clientId) || {
+        id: apt.clientId,
+        name: 'Unknown / Deleted Client',
+        phone: '',
+        quartier: null,
+      },
+    }));
+
     return {
       appointments,
       pagination: {
@@ -346,12 +371,9 @@ export class AppointmentsService {
   }
 
   async getAppointmentById(id: string, authUser: AuthContextUser) {
-    const appointment = await prisma.appointment.findUnique({
+    const rawAppointment = await prisma.appointment.findUnique({
       where: { id },
       include: {
-        client: {
-          select: { id: true, name: true, phone: true, whatsapp: true, quartier: true, introducedByEmployeeId: true },
-        },
         mainTechnician: {
           select: {
             id: true,
@@ -377,9 +399,28 @@ export class AppointmentsService {
       },
     });
 
-    if (!appointment) {
+    if (!rawAppointment) {
       throw new AppError('Appointment not found', HTTP_STATUS.NOT_FOUND);
     }
+
+    const client = rawAppointment.clientId
+      ? await prisma.client.findUnique({
+          where: { id: rawAppointment.clientId },
+          select: { id: true, name: true, phone: true, whatsapp: true, quartier: true, introducedByEmployeeId: true },
+        })
+      : null;
+
+    const appointment = {
+      ...rawAppointment,
+      client: client || {
+        id: rawAppointment.clientId,
+        name: 'Unknown / Deleted Client',
+        phone: '',
+        whatsapp: null,
+        quartier: null,
+        introducedByEmployeeId: null,
+      },
+    };
 
     // RBAC: Technician cannot view other technicians' appointments; Marketer cannot view unrelated appointments
     if (authUser.role === 'TECHNICIAN') {
@@ -576,7 +617,7 @@ export class AppointmentsService {
           performedBy: authUser.id,
         },
       });
-    });
+    }, { maxWait: 10000, timeout: 20000 });
 
     if (newStatus === AppointmentStatus.COMPLETED && appointment.clientId) {
       clientClassificationService.triggerAsyncClassification(
@@ -636,7 +677,7 @@ export class AppointmentsService {
           performedBy: authUser.id,
         },
       });
-    });
+    }, { maxWait: 10000, timeout: 20000 });
 
     whatsappService.triggerAppointmentCancelled(id).catch((err) => {
       logger.error('[Appointments] WhatsApp cancellation notification failed (non-blocking)', {

@@ -1,0 +1,39 @@
+[33mcommit 1272e751190df6b7446df9bf76ec20680af56300[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mmaster[m[33m, [m[1;31morigin/master[m[33m, [m[1;31morigin/HEAD[m[33m)[m
+Merge: 487befd 8cff06d
+Author: satyamgoswami8913-cell <satyamgoswami8913@gmail.com>
+Date:   Fri Dec 4 15:50:15 2026 +0530
+
+    Merge remote-tracking branch 'origin/master'
+    
+    # Conflicts:
+    #       src/modules/invoices/invoices.service.ts
+    #       src/modules/whatsapp/holiday.service.ts
+    #       src/modules/whatsapp/whatsapp.service.ts
+
+ .../appointments/appointments.service.d.ts.map     |   2 [32m+[m[31m-[m
+ dist/modules/appointments/appointments.service.js  |  14 [32m+[m
+ .../appointments/appointments.service.js.map       |   2 [32m+[m[31m-[m
+ .../commissions/commissions.validation.d.ts        |   4 [32m+[m[31m-[m
+ dist/modules/invoices/invoices.service.d.ts.map    |   2 [32m+[m[31m-[m
+ dist/modules/invoices/invoices.service.js          |  15 [32m+[m[31m-[m
+ dist/modules/invoices/invoices.service.js.map      |   2 [32m+[m[31m-[m
+ dist/modules/notifications/notification.types.d.ts |   5 [32m+[m
+ .../notifications/notification.types.d.ts.map      |   2 [32m+[m[31m-[m
+ dist/modules/whatsapp/holiday.service.d.ts.map     |   2 [32m+[m[31m-[m
+ dist/modules/whatsapp/holiday.service.js           |  25 [32m+[m[31m-[m
+ dist/modules/whatsapp/holiday.service.js.map       |   2 [32m+[m[31m-[m
+ dist/modules/whatsapp/metaTemplateRegistry.d.ts    |  62 [32m++++[m
+ .../modules/whatsapp/metaTemplateRegistry.d.ts.map |   1 [32m+[m
+ dist/modules/whatsapp/metaTemplateRegistry.js      | 361 [32m+++++++++++++++++++++[m
+ dist/modules/whatsapp/metaTemplateRegistry.js.map  |   1 [32m+[m
+ dist/modules/whatsapp/whatsapp.adapter.d.ts.map    |   2 [32m+[m[31m-[m
+ dist/modules/whatsapp/whatsapp.adapter.js          |  94 [32m+++++[m[31m-[m
+ dist/modules/whatsapp/whatsapp.adapter.js.map      |   2 [32m+[m[31m-[m
+ dist/modules/whatsapp/whatsapp.controller.d.ts.map |   2 [32m+[m[31m-[m
+ dist/modules/whatsapp/whatsapp.controller.js       |  35 [32m+[m[31m-[m
+ dist/modules/whatsapp/whatsapp.controller.js.map   |   2 [32m+[m[31m-[m
+ dist/modules/whatsapp/whatsapp.service.d.ts        |  58 [32m++++[m
+ dist/modules/whatsapp/whatsapp.service.d.ts.map    |   2 [32m+[m[31m-[m
+ dist/modules/whatsapp/whatsapp.service.js          | 236 [32m++++++++++++[m[31m--[m
+ dist/modules/whatsapp/whatsapp.service.js.map      |   2 [32m+[m[31m-[m
+ 26 files changed, 870 insertions(+), 67 deletions(-)
