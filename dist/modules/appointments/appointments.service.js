@@ -394,6 +394,14 @@ class AppointmentsService {
                 performedBy: authUser.id,
             },
         });
+        if (hasScheduleChange) {
+            whatsapp_service_1.whatsappService.triggerAppointmentRescheduled(updated.id).catch((err) => {
+                logger_1.logger.error('[Appointments] WhatsApp reschedule notification failed (non-blocking)', {
+                    appointmentId: updated.id,
+                    error: err?.message || String(err),
+                });
+            });
+        }
         return this.getAppointmentById(updated.id, authUser);
     }
     async changeAppointmentStatus(id, data, authUser) {
@@ -526,6 +534,12 @@ class AppointmentsService {
                     details: `Appointment on ${appointment.appointmentDate.toISOString().split('T')[0]} at ${appointment.appointmentTime} cancelled by ${authUser.role}`,
                     performedBy: authUser.id,
                 },
+            });
+        });
+        whatsapp_service_1.whatsappService.triggerAppointmentCancelled(id).catch((err) => {
+            logger_1.logger.error('[Appointments] WhatsApp cancellation notification failed (non-blocking)', {
+                appointmentId: id,
+                error: err?.message || String(err),
             });
         });
         return this.getAppointmentById(id, authUser);

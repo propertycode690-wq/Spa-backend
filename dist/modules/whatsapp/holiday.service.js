@@ -20,6 +20,7 @@ const logger_1 = require("../../utils/logger");
 const database_1 = __importDefault(require("../../config/database"));
 const whatsapp_adapter_1 = require("./whatsapp.adapter");
 const whatsapp_types_1 = require("./whatsapp.types");
+const metaTemplateRegistry_1 = require("./metaTemplateRegistry");
 exports.UNIVERSAL_HOLIDAY_TEMPLATE = `Hi {NAME},
 
 Happy {OCCASION} from OMEGA SPA! 🌸 Wishing you and your loved ones happiness, peace, good health and joy.
@@ -466,17 +467,27 @@ class HolidayService {
             const rawLang = String(client.preferredLanguage || 'FR').toUpperCase();
             const clientLang = rawLang === 'EN' ? 'EN' : rawLang === 'BOTH' ? 'BOTH' : 'FR';
             const renderedMessage = this.formatMessage(clientName, cleanHolidayName, clientLang);
+            const requestedTplLang = clientLang === 'EN' ? 'en' : 'fr';
+            await (0, metaTemplateRegistry_1.refreshApprovedTemplatesFromMeta)();
+            const tplResolution = (0, metaTemplateRegistry_1.resolveMetaTemplate)(exports.META_HOLIDAY_TEMPLATE_NAME, requestedTplLang);
+            if (tplResolution.fallbackUsed) {
+                logger_1.logger.info('[HolidayService] Template language fallback applied', {
+                    templateName: exports.META_HOLIDAY_TEMPLATE_NAME,
+                    requestedLanguage: tplResolution.requestedLanguage,
+                    resolvedLanguage: tplResolution.resolvedLanguage,
+                });
+            }
             // Meta Cloud API template metadata
             const templateMetadata = {
                 template: {
                     name: exports.META_HOLIDAY_TEMPLATE_NAME,
-                    language: clientLang === 'EN' ? 'en' : 'fr',
+                    language: tplResolution.resolvedLanguage,
                     components: [
                         {
                             type: 'body',
                             parameters: [
-                                { type: 'text', text: clientName },
-                                { type: 'text', text: cleanHolidayName },
+                                { type: 'text', text: (0, metaTemplateRegistry_1.sanitizeTemplateParam)(clientName, 'Valued Client') },
+                                { type: 'text', text: (0, metaTemplateRegistry_1.sanitizeTemplateParam)(cleanHolidayName, 'Special Holiday') },
                             ],
                         },
                     ],
@@ -544,16 +555,18 @@ class HolidayService {
             .replace(/\s+/g, ' ')
             .slice(0, 60);
         const message = this.formatMessage(clientName, holidayName, resolvedLang);
+        await (0, metaTemplateRegistry_1.refreshApprovedTemplatesFromMeta)();
+        const tplResolution = (0, metaTemplateRegistry_1.resolveMetaTemplate)(exports.META_HOLIDAY_TEMPLATE_NAME, resolvedLang === 'EN' ? 'en' : 'fr');
         const templateMetadata = {
             template: {
                 name: exports.META_HOLIDAY_TEMPLATE_NAME,
-                language: resolvedLang === 'EN' ? 'en' : 'fr',
+                language: tplResolution.resolvedLanguage,
                 components: [
                     {
                         type: 'body',
                         parameters: [
-                            { type: 'text', text: clientName },
-                            { type: 'text', text: holidayName },
+                            { type: 'text', text: (0, metaTemplateRegistry_1.sanitizeTemplateParam)(clientName, fallbackName) },
+                            { type: 'text', text: (0, metaTemplateRegistry_1.sanitizeTemplateParam)(holidayName, 'Special Holiday') },
                         ],
                     },
                 ],

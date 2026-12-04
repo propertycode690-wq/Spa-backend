@@ -164,9 +164,20 @@ class WhatsAppController {
             if (!invoiceId)
                 throw new errorHandler_1.AppError('invoiceId is required', constants_1.HTTP_STATUS.BAD_REQUEST);
             const result = await whatsapp_service_1.whatsappService.sendInvoicePdf(invoiceId, phone);
+            if (!result.success) {
+                const statusCode = result.errorCategory === 'PERMANENT_PARAM' || result.errorCategory === 'PERMANENT_TEMPLATE'
+                    ? constants_1.HTTP_STATUS.BAD_REQUEST
+                    : 502;
+                res.status(statusCode).json({
+                    success: false,
+                    message: result.failureReason || 'Failed to deliver PDF Receipt via WhatsApp',
+                    data: result,
+                });
+                return;
+            }
             res.status(constants_1.HTTP_STATUS.OK).json({
-                success: result.success,
-                message: result.success ? 'PDF Receipt delivered to WhatsApp' : 'Failed to deliver PDF Receipt',
+                success: true,
+                message: 'PDF Receipt delivered to WhatsApp',
                 data: result,
             });
         }
@@ -180,9 +191,27 @@ class WhatsAppController {
             if (!invoiceId)
                 throw new errorHandler_1.AppError('invoiceId is required', constants_1.HTTP_STATUS.BAD_REQUEST);
             const result = await whatsapp_service_1.whatsappService.sendInvoiceFeedback(invoiceId, phone);
+            const logStatus = result.log?.status;
+            if (logStatus === 'FAILED') {
+                res.status(502).json({
+                    success: false,
+                    message: result.log?.failureReason || 'Failed to dispatch feedback link via WhatsApp',
+                    data: result,
+                });
+                return;
+            }
+            if (logStatus === 'SKIPPED') {
+                res.status(constants_1.HTTP_STATUS.OK).json({
+                    success: false,
+                    skipped: true,
+                    message: result.log?.failureReason || 'Feedback dispatch skipped by pre-flight policy',
+                    data: result,
+                });
+                return;
+            }
             res.status(constants_1.HTTP_STATUS.OK).json({
                 success: true,
-                message: 'Feedback link dispatched to WhatsApp',
+                message: result.alreadySent ? 'Feedback link was already sent' : 'Feedback link dispatched to WhatsApp',
                 data: result,
             });
         }

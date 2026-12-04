@@ -9,6 +9,7 @@ const loyalty_service_1 = require("../loyalty/loyalty.service");
 const commissions_service_1 = require("../commissions/commissions.service");
 const influencers_service_1 = require("../influencers/influencers.service");
 const clientClassification_service_1 = require("../clients/clientClassification.service");
+const whatsapp_service_1 = require("../whatsapp/whatsapp.service");
 const client_1 = require("@prisma/client");
 const database_1 = __importDefault(require("../../config/database"));
 const logger_1 = require("../../utils/logger");
@@ -555,8 +556,18 @@ class InvoicesService {
                     }
                     return created;
                 });
-                if (invoice.status === client_1.InvoiceStatus.PAID && invoice.clientId) {
-                    clientClassification_service_1.clientClassificationService.triggerAsyncClassification(invoice.clientId, 'invoices.createInvoice');
+                if (invoice.status === client_1.InvoiceStatus.PAID) {
+                    if (invoice.clientId) {
+                        clientClassification_service_1.clientClassificationService.triggerAsyncClassification(invoice.clientId, 'invoices.createInvoice');
+                    }
+                    if (invoice.clientId || invoice.clientPhone) {
+                        whatsapp_service_1.whatsappService.sendInvoiceFeedback(invoice.id).catch((err) => {
+                            logger_1.logger.error('[Invoices] Auto invoice feedback WhatsApp failed (non-blocking)', {
+                                invoiceId: invoice.id,
+                                error: err?.message || String(err),
+                            });
+                        });
+                    }
                 }
                 return this.getInvoiceById(invoice.id);
             }

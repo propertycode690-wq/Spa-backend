@@ -17,6 +17,7 @@ const fs_1 = __importDefault(require("fs"));
 const path_1 = __importDefault(require("path"));
 const logger_1 = require("../../utils/logger");
 const chatbot_service_1 = require("./chatbot/chatbot.service");
+const metaTemplateRegistry_1 = require("./metaTemplateRegistry");
 function normalizeAutomationType(input) {
     const up = (input || '').toUpperCase().replace(/-/g, '_');
     if (up === 'BIRTHDAY_GREETING' || up === 'BIRTHDAY')
@@ -324,7 +325,7 @@ class WhatsAppService {
      * Core dispatch logic with strict idempotency check and audit logging.
      */
     async dispatchMessage(params) {
-        const { recipientPhone, message, idempotencyKey, automationType, clientId, appointmentId, invoiceId, templateName, templateVariables, templateLanguage, skipActiveCheck, isStaffMessage, } = params;
+        const { recipientPhone, message, idempotencyKey, automationType, clientId, appointmentId, invoiceId, templateName, templateVariables, templateLanguage, skipActiveCheck, skipAppointmentDedupe, isStaffMessage, } = params;
         // 1. Strict Idempotency Check: Verify if message already logged with this key
         const existingLog = await database_1.default.whatsAppMessageLog.findUnique({
             where: { idempotencyKey },
@@ -336,7 +337,7 @@ class WhatsAppService {
             };
         }
         // Secondary check: prevent duplicate sent/queued automation messages for the same appointment
-        if (appointmentId && automationType) {
+        if (appointmentId && automationType && !skipAppointmentDedupe) {
             const existingByAppt = await database_1.default.whatsAppMessageLog.findFirst({
                 where: {
                     appointmentId,
@@ -441,7 +442,8 @@ class WhatsAppService {
         // Build Meta template metadata if templateName is provided
         let metadata = undefined;
         if (templateName) {
-            const resolvedLanguage = templateLanguage ||
+            await (0, metaTemplateRegistry_1.refreshApprovedTemplatesFromMeta)();
+            const requestedLanguage = templateLanguage ||
                 ([
                     'client_welcome',
                     'appointment_booking_confirmation',
@@ -455,20 +457,52 @@ class WhatsAppService {
                     'rebooking_reminder',
                     'daily_close_summary',
                     'invoice_pdf_receipt',
+                    'omega_holiday_greeting',
                 ].includes(templateName)
                     ? 'en'
                     : 'en_US');
+            const resolution = (0, metaTemplateRegistry_1.resolveMetaTemplate)(templateName, requestedLanguage);
+            if (!resolution.approved) {
+                logger_1.logger.warn('[WhatsApp Dispatch] Skipping unapproved Meta template pre-flight', {
+                    templateName,
+                    requestedLanguage,
+                    recipientPhone,
+                    reason: resolution.reason,
+                });
+                const skippedLog = await database_1.default.whatsAppMessageLog.create({
+                    data: {
+                        clientId,
+                        invoiceId,
+                        appointmentId,
+                        automationType,
+                        recipientPhone,
+                        message,
+                        status: 'SKIPPED',
+                        failureReason: resolution.reason || `Meta template "${templateName}" is not approved`,
+                        idempotencyKey,
+                    },
+                });
+                return { alreadySent: false, log: skippedLog };
+            }
+            if (resolution.fallbackUsed) {
+                logger_1.logger.info('[WhatsApp Dispatch] Meta template locale fallback applied', {
+                    templateName,
+                    requestedLanguage: resolution.requestedLanguage,
+                    resolvedLanguage: resolution.resolvedLanguage,
+                    recipientPhone,
+                });
+            }
             metadata = {
                 template: {
-                    name: templateName,
-                    language: resolvedLanguage,
+                    name: resolution.templateName,
+                    language: resolution.resolvedLanguage,
                     components: templateVariables && templateVariables.length > 0
                         ? [
                             {
                                 type: 'body',
                                 parameters: templateVariables.map((v) => ({
                                     type: 'text',
-                                    text: String(v ?? ''),
+                                    text: (0, metaTemplateRegistry_1.sanitizeTemplateParam)(v),
                                 })),
                             },
                         ]
@@ -749,11 +783,11 @@ class WhatsAppService {
             templateName: 'payment_confirmation_',
             templateLanguage,
             templateVariables: [
-                String(event.placeholders.clientName || 'Valued Guest'),
+                (0, metaTemplateRegistry_1.sanitizeTemplateParam)(event.placeholders.clientName, 'Valued Guest'),
                 Number(event.placeholders.amount || 0).toLocaleString(),
-                String(event.placeholders.invoiceNumber || 'INV-0001'),
-                String(event.placeholders.paymentMethod || 'Cash'),
-                String(event.placeholders.loyaltyPoints || '0'),
+                (0, metaTemplateRegistry_1.sanitizeTemplateParam)(event.placeholders.invoiceNumber, 'INV-0001'),
+                (0, metaTemplateRegistry_1.formatPaymentMethodLabel)(String(event.placeholders.paymentMethod || 'Cash')),
+                (0, metaTemplateRegistry_1.sanitizeTemplateParam)(event.placeholders.loyaltyPoints, '0'),
             ],
         });
         return paymentResult;
@@ -796,7 +830,7 @@ class WhatsAppService {
         });
         if (!invoice)
             throw new errorHandler_1.AppError('Invoice not found', constants_1.HTTP_STATUS.NOT_FOUND);
-        const phone = recipientPhoneOverride || invoice.client?.phone || invoice.client?.whatsapp;
+        const phone = recipientPhoneOverride || invoice.client?.phone || invoice.client?.whatsapp || invoice.clientPhone;
         if (!phone)
             throw new errorHandler_1.AppError('Client has no phone number on file', constants_1.HTTP_STATUS.BAD_REQUEST);
         // 1. Generate PDF buffer
@@ -863,6 +897,15 @@ class WhatsAppService {
             : clientLang === 'BOTH'
                 ? `${captionFr}\n\n---\n\n${captionEn}`
                 : captionFr;
+        await (0, metaTemplateRegistry_1.refreshApprovedTemplatesFromMeta)();
+        const pdfTplResolution = (0, metaTemplateRegistry_1.resolveMetaTemplate)('invoice_pdf_receipt', clientLang === 'EN' ? 'en' : 'fr');
+        if (pdfTplResolution.fallbackUsed) {
+            logger_1.logger.info('[WhatsApp] PDF receipt template locale fallback applied', {
+                invoiceId: invoice.id,
+                requestedLanguage: pdfTplResolution.requestedLanguage,
+                resolvedLanguage: pdfTplResolution.resolvedLanguage,
+            });
+        }
         // 2. Dispatch document via Meta API (tries invoice_pdf_receipt template first)
         const result = await whatsapp_adapter_1.whatsappAdapter.sendDocument({
             recipientPhone: phone,
@@ -870,14 +913,14 @@ class WhatsAppService {
             filename,
             caption,
             template: {
-                name: 'invoice_pdf_receipt',
-                language: clientLang === 'EN' ? 'en' : 'fr',
+                name: pdfTplResolution.templateName,
+                language: pdfTplResolution.resolvedLanguage,
                 variables: [
-                    invoice.client?.name || 'Valued Guest',
+                    (0, metaTemplateRegistry_1.sanitizeTemplateParam)(invoice.client?.name || invoice.clientName, 'Valued Guest'),
                     Number(invoice.total || 0).toLocaleString(),
-                    invNum,
-                    invoice.payments?.[0]?.paymentMethod || 'Cash',
-                    invoice.client?.loyalty?.balance || 0,
+                    (0, metaTemplateRegistry_1.sanitizeTemplateParam)(invNum, 'INV'),
+                    (0, metaTemplateRegistry_1.formatPaymentMethodLabel)(invoice.payments?.[0]?.paymentMethod),
+                    (0, metaTemplateRegistry_1.sanitizeTemplateParam)(invoice.client?.loyalty?.balance ?? 0, '0'),
                 ],
             },
         });
@@ -909,6 +952,9 @@ class WhatsAppService {
         return {
             success: result.success,
             status: result.status,
+            failureReason: result.failureReason || null,
+            errorCode: result.errorCode ?? null,
+            errorCategory: result.errorCategory || null,
             log,
             filename,
         };
@@ -1308,9 +1354,11 @@ class WhatsAppService {
             templateLanguage: confirmTplLang,
             templateVariables: confirmationVariables,
         });
-        // If the new appointment_booking_confirmation template is still PENDING Meta approval, fallback temporarily
-        if (dispatchRes.log?.status === 'FAILED' && dispatchRes.log.failureReason?.toLowerCase().includes('pending')) {
-            logger_1.logger.warn('[WhatsApp] appointment_booking_confirmation is still pending Meta approval. Using appointment_reminder fallback temporarily.');
+        // If appointment_booking_confirmation fails due to missing/pending Meta template or translation, fallback temporarily
+        const failureLower = (dispatchRes.log?.failureReason || '').toLowerCase();
+        if (dispatchRes.log?.status === 'FAILED' &&
+            (failureLower.includes('pending') || failureLower.includes('132001') || failureLower.includes('translation'))) {
+            logger_1.logger.warn('[WhatsApp] appointment_booking_confirmation unavailable on Meta; using appointment_reminder fallback.');
             return this.dispatchMessage({
                 recipientPhone: phone,
                 message: confirmMsg,
@@ -1384,6 +1432,99 @@ class WhatsAppService {
                 serviceNames,
                 appointmentDate,
                 appointmentTime,
+            ],
+        });
+    }
+    /**
+     * 8c. Appointment Rescheduled Trigger (template-guarded until appointment_rescheduled is approved on Meta)
+     */
+    async triggerAppointmentRescheduled(appointmentId) {
+        const appointment = await database_1.default.appointment.findUnique({
+            where: { id: appointmentId },
+            include: {
+                client: true,
+                mainTechnician: { include: { staffProfile: true } },
+                appointmentServices: { include: { service: { select: { name: true } } } },
+            },
+        });
+        if (!appointment || !appointment.client) {
+            return { alreadySent: false, log: null, skipped: true };
+        }
+        const phone = appointment.client.phone || appointment.client.whatsapp;
+        if (!phone || !phone.trim()) {
+            return { alreadySent: false, log: null, skipped: true };
+        }
+        const serviceNames = appointment.appointmentServices.map((as) => as.service?.name).filter(Boolean).join(', ') ||
+            appointment.serviceSummary ||
+            'Spa Treatment';
+        const technicianName = appointment.mainTechnician?.staffProfile?.name || 'our specialist';
+        const appointmentDate = appointment.appointmentDate
+            ? new Date(appointment.appointmentDate).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+            : 'Upcoming';
+        const appointmentTime = appointment.appointmentTime || '14:00';
+        const clientLang = this.normalizeLanguage(appointment.client.preferredLanguage);
+        const tplLang = clientLang === 'EN' ? 'en' : 'fr';
+        return this.dispatchMessage({
+            recipientPhone: phone.trim(),
+            message: `Hello ${appointment.client.name || 'Valued Guest'}, your OMEGA SPA appointment has been rescheduled to ${appointmentDate} at ${appointmentTime} (${serviceNames} with ${technicianName}).`,
+            idempotencyKey: `appt-reschedule:${appointmentId}:${appointmentDate}:${appointmentTime}`,
+            automationType: whatsapp_types_1.WhatsAppAutomationType.APPOINTMENT_REMINDER,
+            clientId: appointment.client.id,
+            appointmentId: appointment.id,
+            templateName: 'appointment_rescheduled',
+            templateLanguage: tplLang,
+            skipAppointmentDedupe: true,
+            templateVariables: [
+                appointment.client.name || 'Valued Guest',
+                appointmentDate,
+                appointmentTime,
+                serviceNames,
+                technicianName,
+            ],
+        });
+    }
+    /**
+     * 8d. Appointment Cancelled Trigger (template-guarded until appointment_cancelled is approved on Meta)
+     */
+    async triggerAppointmentCancelled(appointmentId) {
+        const appointment = await database_1.default.appointment.findUnique({
+            where: { id: appointmentId },
+            include: {
+                client: true,
+                appointmentServices: { include: { service: { select: { name: true } } } },
+            },
+        });
+        if (!appointment || !appointment.client) {
+            return { alreadySent: false, log: null, skipped: true };
+        }
+        const phone = appointment.client.phone || appointment.client.whatsapp;
+        if (!phone || !phone.trim()) {
+            return { alreadySent: false, log: null, skipped: true };
+        }
+        const serviceNames = appointment.appointmentServices.map((as) => as.service?.name).filter(Boolean).join(', ') ||
+            appointment.serviceSummary ||
+            'Spa Treatment';
+        const appointmentDate = appointment.appointmentDate
+            ? new Date(appointment.appointmentDate).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+            : 'Scheduled';
+        const appointmentTime = appointment.appointmentTime || '';
+        const clientLang = this.normalizeLanguage(appointment.client.preferredLanguage);
+        const tplLang = clientLang === 'EN' ? 'en' : 'fr';
+        return this.dispatchMessage({
+            recipientPhone: phone.trim(),
+            message: `Hello ${appointment.client.name || 'Valued Guest'}, your OMEGA SPA appointment (${serviceNames}) on ${appointmentDate} ${appointmentTime} has been cancelled.`,
+            idempotencyKey: `appt-cancel:${appointmentId}`,
+            automationType: whatsapp_types_1.WhatsAppAutomationType.APPOINTMENT_REMINDER,
+            clientId: appointment.client.id,
+            appointmentId: appointment.id,
+            templateName: 'appointment_cancelled',
+            templateLanguage: tplLang,
+            skipAppointmentDedupe: true,
+            templateVariables: [
+                appointment.client.name || 'Valued Guest',
+                appointmentDate,
+                appointmentTime || '-',
+                serviceNames,
             ],
         });
     }
@@ -1779,6 +1920,27 @@ class WhatsAppService {
             throw new errorHandler_1.AppError('WhatsApp message log not found', constants_1.HTTP_STATUS.NOT_FOUND);
         }
         const log = existing;
+        // If this was a PDF invoice receipt, check restriction/recipient permanence then re-run sendInvoicePdf
+        const isPdfAttachment = String(log.message || '').startsWith('[PDF Attachment]') && Boolean(log.invoiceId);
+        const reasonText = String(log.failureReason || '');
+        const reasonLower = reasonText.toLowerCase();
+        const isLegacyTranslation132001 = reasonLower.includes('132001') || reasonLower.includes('translation');
+        if (reasonText && (0, metaTemplateRegistry_1.isPermanentFailureReason)(reasonText) && !isLegacyTranslation132001) {
+            throw new errorHandler_1.AppError(`Cannot retry message due to permanent Meta error: ${reasonText}`, constants_1.HTTP_STATUS.BAD_REQUEST);
+        }
+        if (isPdfAttachment) {
+            await (0, metaTemplateRegistry_1.refreshApprovedTemplatesFromMeta)();
+            const pdfRes = await this.sendInvoicePdf(log.invoiceId, log.recipientPhone);
+            return database_1.default.whatsAppMessageLog.update({
+                where: { id: logId },
+                data: {
+                    status: pdfRes.status,
+                    providerMessageId: pdfRes.log?.providerMessageId || log.providerMessageId,
+                    failureReason: pdfRes.failureReason || null,
+                    sentAt: pdfRes.status === 'SENT' ? new Date() : null,
+                },
+            });
+        }
         let templateName = undefined;
         let templateLanguage = 'en';
         let templateVariables = undefined;
@@ -1865,9 +2027,9 @@ class WhatsAppService {
             case whatsapp_types_1.WhatsAppAutomationType.PAYMENT_CONFIRMATION: {
                 templateName = 'payment_confirmation_';
                 templateLanguage = clientTemplateLang;
-                const total = log.invoice ? Number(log.invoice.total).toLocaleString('fr-FR') : '0';
+                const total = log.invoice ? Number(log.invoice.total).toLocaleString() : '0';
                 const invoiceNum = log.invoice?.invoiceNumber || 'INV-0000';
-                const paymentMethod = (log.invoice?.paymentMethod || 'CASH').replace('_', ' ');
+                const paymentMethod = (0, metaTemplateRegistry_1.formatPaymentMethodLabel)(log.invoice?.paymentMethod);
                 const loyaltyPoints = log.client?.loyaltyPoints || 0;
                 templateVariables = [clientName, total, invoiceNum, paymentMethod, loyaltyPoints];
                 break;
@@ -1879,7 +2041,11 @@ class WhatsAppService {
                 const serviceName = log.appointment?.serviceSummary || 'Spa Treatment';
                 const techName = log.appointment?.mainTechnician?.staffProfile?.name || 'your technician';
                 const points = log.client?.loyaltyPoints || 0;
-                templateVariables = [clientName, serviceName, techName, points];
+                const feedbackUrlMatch = String(log.message || '').match(/https?:\/\/[^\s]+/);
+                const feedbackUrl = feedbackUrlMatch?.[0] || process.env.FRONTEND_URL || 'https://omega-spa-pos.netlify.app';
+                templateVariables = isFeedback
+                    ? [clientName, serviceName, techName, points, feedbackUrl]
+                    : [clientName, serviceName, techName, points];
                 break;
             }
             case whatsapp_types_1.WhatsAppAutomationType.BIRTHDAY: {
@@ -1906,33 +2072,39 @@ class WhatsAppService {
                 break;
             }
             default: {
-                if (String(log.idempotencyKey || '').startsWith('holiday:')) {
-                    templateName = 'holiday_greeting';
+                if (String(log.idempotencyKey || '').startsWith('holiday:') || String(log.idempotencyKey || '').startsWith('HOLIDAY_')) {
+                    templateName = 'omega_holiday_greeting';
                     templateLanguage = clientTemplateLang;
                     templateVariables = [clientName, 'OMEGA SPA'];
                 }
                 break;
             }
         }
-        const metadata = templateName
-            ? {
+        let metadata = undefined;
+        if (templateName) {
+            await (0, metaTemplateRegistry_1.refreshApprovedTemplatesFromMeta)();
+            const resolution = (0, metaTemplateRegistry_1.resolveMetaTemplate)(templateName, templateLanguage);
+            if (!resolution.approved) {
+                throw new errorHandler_1.AppError(resolution.reason || `Cannot retry: Meta template "${templateName}" is not approved.`, constants_1.HTTP_STATUS.BAD_REQUEST);
+            }
+            metadata = {
                 template: {
-                    name: templateName,
-                    language: templateLanguage,
+                    name: resolution.templateName,
+                    language: resolution.resolvedLanguage,
                     components: templateVariables && templateVariables.length > 0
                         ? [
                             {
                                 type: 'body',
                                 parameters: templateVariables.map((v) => ({
                                     type: 'text',
-                                    text: String(v ?? ''),
+                                    text: (0, metaTemplateRegistry_1.sanitizeTemplateParam)(v),
                                 })),
                             },
                         ]
                         : undefined,
                 },
-            }
-            : undefined;
+            };
+        }
         const sendResult = await whatsapp_adapter_1.whatsappAdapter.send({
             channel: 'WHATSAPP',
             recipient: { phone: log.recipientPhone, clientId: log.clientId || undefined },

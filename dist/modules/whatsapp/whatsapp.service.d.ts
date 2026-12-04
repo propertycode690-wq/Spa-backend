@@ -88,6 +88,7 @@ export declare class WhatsAppService {
         templateVariables?: (string | number)[];
         templateLanguage?: string;
         skipActiveCheck?: boolean;
+        skipAppointmentDedupe?: boolean;
         isStaffMessage?: boolean;
     }): Promise<{
         alreadySent: boolean;
@@ -230,6 +231,9 @@ export declare class WhatsAppService {
     sendInvoicePdf(invoiceId: string, recipientPhoneOverride?: string): Promise<{
         success: boolean;
         status: import("../notifications").NotificationDeliveryStatus;
+        failureReason: string | null;
+        errorCode: string | number | null;
+        errorCategory: import("../notifications").MetaErrorCategory | null;
         log: {
             message: string;
             id: string;
@@ -463,6 +467,60 @@ export declare class WhatsAppService {
         alreadySent: boolean;
         log: null;
         error: string;
+    }>;
+    /**
+     * 8c. Appointment Rescheduled Trigger (template-guarded until appointment_rescheduled is approved on Meta)
+     */
+    triggerAppointmentRescheduled(appointmentId: string): Promise<{
+        alreadySent: boolean;
+        log: {
+            message: string;
+            id: string;
+            createdAt: Date;
+            updatedAt: Date;
+            status: import(".prisma/client").$Enums.WhatsAppMessageStatus;
+            failureReason: string | null;
+            providerMessageId: string | null;
+            sentAt: Date | null;
+            idempotencyKey: string;
+            clientId: string | null;
+            appointmentId: string | null;
+            invoiceId: string | null;
+            recipientPhone: string;
+            automationType: import(".prisma/client").$Enums.WhatsAppAutomationType | null;
+            scheduledFor: Date | null;
+        };
+    } | {
+        alreadySent: boolean;
+        log: null;
+        skipped: boolean;
+    }>;
+    /**
+     * 8d. Appointment Cancelled Trigger (template-guarded until appointment_cancelled is approved on Meta)
+     */
+    triggerAppointmentCancelled(appointmentId: string): Promise<{
+        alreadySent: boolean;
+        log: {
+            message: string;
+            id: string;
+            createdAt: Date;
+            updatedAt: Date;
+            status: import(".prisma/client").$Enums.WhatsAppMessageStatus;
+            failureReason: string | null;
+            providerMessageId: string | null;
+            sentAt: Date | null;
+            idempotencyKey: string;
+            clientId: string | null;
+            appointmentId: string | null;
+            invoiceId: string | null;
+            recipientPhone: string;
+            automationType: import(".prisma/client").$Enums.WhatsAppAutomationType | null;
+            scheduledFor: Date | null;
+        };
+    } | {
+        alreadySent: boolean;
+        log: null;
+        skipped: boolean;
     }>;
     /**
      * 9. Instant New Client Welcome — triggered automatically when a new client is added to the system.

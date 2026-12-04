@@ -13,14 +13,14 @@ export declare const commissionQuerySchema: z.ZodObject<{
     limit: z.ZodOptional<z.ZodUnion<[z.ZodString, z.ZodNumber]>>;
 }, "strip", z.ZodTypeAny, {
     limit?: string | number | undefined;
-    status?: "PENDING" | "PAID" | "APPROVED" | "ADJUSTED" | undefined;
+    status?: "PENDING" | "APPROVED" | "PAID" | "ADJUSTED" | undefined;
     page?: string | number | undefined;
     technicianId?: string | undefined;
     startDate?: string | undefined;
     endDate?: string | undefined;
 }, {
     limit?: string | number | undefined;
-    status?: "PENDING" | "PAID" | "APPROVED" | "ADJUSTED" | undefined;
+    status?: "PENDING" | "APPROVED" | "PAID" | "ADJUSTED" | undefined;
     page?: string | number | undefined;
     technicianId?: string | undefined;
     startDate?: string | undefined;

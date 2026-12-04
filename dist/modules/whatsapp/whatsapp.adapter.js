@@ -3,6 +3,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.whatsappAdapter = exports.WhatsAppProviderAdapter = void 0;
 const env_1 = require("../../config/env");
 const logger_1 = require("../../utils/logger");
+const metaTemplateRegistry_1 = require("./metaTemplateRegistry");
 /**
  * Meta WhatsApp Cloud API Provider Adapter (v20.0)
  *
@@ -31,7 +32,7 @@ class WhatsAppProviderAdapter {
         this.phoneNumberId = env_1.env.WHATSAPP_PHONE_NUMBER_ID || '';
         this.accessToken = env_1.env.WHATSAPP_ACCESS_TOKEN || '';
         this.webhookVerifyToken = env_1.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '';
-        this.apiBaseUrl = `https://graph.facebook.com/v20.0/${this.phoneNumberId}/messages`;
+        this.apiBaseUrl = `https://graph.facebook.com/v21.0/${this.phoneNumberId}/messages`;
     }
     /**
      * Check if the provider has valid credentials configured
@@ -85,6 +86,14 @@ class WhatsAppProviderAdapter {
         try {
             let metaPayload;
             if (templateData?.name) {
+                const sanitizedComponents = templateData.components?.map((comp) => ({
+                    ...comp,
+                    parameters: Array.isArray(comp.parameters)
+                        ? comp.parameters.map((param) => param.type === 'text'
+                            ? { ...param, text: (0, metaTemplateRegistry_1.sanitizeTemplateParam)(param.text) }
+                            : param)
+                        : comp.parameters,
+                }));
                 // Send as Meta approved template message with dynamic variables
                 metaPayload = {
                     messaging_product: 'whatsapp',
@@ -96,8 +105,8 @@ class WhatsAppProviderAdapter {
                         language: {
                             code: templateData.language || 'en',
                         },
-                        ...(templateData.components && templateData.components.length > 0
-                            ? { components: templateData.components }
+                        ...(sanitizedComponents && sanitizedComponents.length > 0
+                            ? { components: sanitizedComponents }
                             : {}),
                     },
                 };
@@ -135,17 +144,27 @@ class WhatsAppProviderAdapter {
                     || responseData?.error?.error_data?.details
                     || `Meta API returned HTTP ${response.status}`;
                 const errorCode = responseData?.error?.code || response.status;
+                const errorSubcode = responseData?.error?.error_subcode;
+                const classified = (0, metaTemplateRegistry_1.classifyMetaError)(errorCode, errorSubcode, errorMsg, response.status);
                 logger_1.logger.error('[WhatsApp] Meta Cloud API error', {
                     status: response.status,
                     errorCode,
+                    errorSubcode,
+                    errorCategory: classified.category,
+                    retryable: classified.retryable,
                     errorMsg,
                     recipient: normalizedPhone,
                     templateName: templateData?.name || null,
+                    templateLanguage: templateData?.language || null,
                 });
                 return {
                     success: false,
                     status: 'FAILED',
                     failureReason: `Meta API Error (${errorCode}): ${errorMsg}`,
+                    errorCode,
+                    errorSubcode,
+                    errorCategory: classified.category,
+                    retryable: classified.retryable,
                 };
             }
             // Successful dispatch — extract provider message ID
@@ -174,6 +193,8 @@ class WhatsAppProviderAdapter {
                 success: false,
                 status: 'FAILED',
                 failureReason: errMsg,
+                errorCategory: 'TRANSIENT',
+                retryable: true,
             };
         }
     }
@@ -250,7 +271,7 @@ class WhatsAppProviderAdapter {
             formData.append('file', blob, params.filename);
             formData.append('type', 'application/pdf');
             formData.append('messaging_product', 'whatsapp');
-            const uploadRes = await fetch(`https://graph.facebook.com/v20.0/${this.phoneNumberId}/media`, {
+            const uploadRes = await fetch(`https://graph.facebook.com/v21.0/${this.phoneNumberId}/media`, {
                 method: 'POST',
                 headers: {
                     Authorization: `Bearer ${this.accessToken}`,
@@ -259,9 +280,22 @@ class WhatsAppProviderAdapter {
             });
             const uploadData = (await uploadRes.json());
             if (!uploadRes.ok || !uploadData.id) {
-                throw new Error(`Media upload failed: ${JSON.stringify(uploadData)}`);
+                const upCode = uploadData?.error?.code || uploadRes.status;
+                const upSubcode = uploadData?.error?.error_subcode;
+                const upMsg = uploadData?.error?.message || JSON.stringify(uploadData);
+                const upClassified = (0, metaTemplateRegistry_1.classifyMetaError)(upCode, upSubcode, upMsg, uploadRes.status);
+                return {
+                    success: false,
+                    status: 'FAILED',
+                    failureReason: `Meta Media Upload Error (${upCode}): ${upMsg}`,
+                    errorCode: upCode,
+                    errorSubcode: upSubcode,
+                    errorCategory: upClassified.category,
+                    retryable: upClassified.retryable,
+                };
             }
             const mediaId = uploadData.id;
+            let primaryTemplateError = null;
             // 2. If a template is configured (e.g. invoice_pdf_receipt), try Meta Approved Document Template first
             if (params.template?.name) {
                 const templatePayload = {
@@ -291,7 +325,7 @@ class WhatsAppProviderAdapter {
                                         type: 'body',
                                         parameters: params.template.variables.map((v) => ({
                                             type: 'text',
-                                            text: String(v ?? ''),
+                                            text: (0, metaTemplateRegistry_1.sanitizeTemplateParam)(v),
                                         })),
                                     },
                                 ]
@@ -313,11 +347,34 @@ class WhatsAppProviderAdapter {
                         success: true,
                         status: 'SENT',
                         providerMessageId: templateData.messages[0].id,
+                        sentAt: new Date(),
                     };
                 }
-                logger_1.logger.warn('[WhatsApp] Template document send failed, falling back to standard document:', templateData);
+                const tplCode = templateData?.error?.code || templateRes.status;
+                const tplSubcode = templateData?.error?.error_subcode;
+                const tplMsg = templateData?.error?.message || templateData?.error?.error_data?.details || `HTTP ${templateRes.status}`;
+                const tplClassified = (0, metaTemplateRegistry_1.classifyMetaError)(tplCode, tplSubcode, tplMsg, templateRes.status);
+                primaryTemplateError = { errorCode: tplCode, errorSubcode: tplSubcode, errorMsg: tplMsg, classified: tplClassified };
+                logger_1.logger.warn('[WhatsApp] Template document send failed', {
+                    templateName: params.template.name,
+                    language: params.template.language || 'en',
+                    errorCode: tplCode,
+                    errorCategory: tplClassified.category,
+                    errorMsg: tplMsg,
+                });
+                if (tplClassified.category === 'PERMANENT_RESTRICTION' || tplClassified.category === 'PERMANENT_AUTH') {
+                    return {
+                        success: false,
+                        status: 'FAILED',
+                        failureReason: `Meta API Error (${tplCode}): ${tplMsg}`,
+                        errorCode: tplCode,
+                        errorSubcode: tplSubcode,
+                        errorCategory: tplClassified.category,
+                        retryable: false,
+                    };
+                }
             }
-            // 3. Fallback: Dispatch standard document message via Meta Cloud API
+            // 3. Fallback: Dispatch standard document message via Meta Cloud API (succeeds if 24h session window is open)
             const metaPayload = {
                 messaging_product: 'whatsapp',
                 recipient_type: 'individual',
@@ -339,7 +396,26 @@ class WhatsAppProviderAdapter {
             });
             const sendData = (await sendRes.json());
             if (!sendRes.ok) {
-                throw new Error(`Document dispatch failed: ${JSON.stringify(sendData)}`);
+                const docCode = sendData?.error?.code || sendRes.status;
+                const docSubcode = sendData?.error?.error_subcode;
+                const docMsg = sendData?.error?.message || JSON.stringify(sendData);
+                const docClassified = (0, metaTemplateRegistry_1.classifyMetaError)(docCode, docSubcode, docMsg, sendRes.status);
+                // Preserve root template error when fallback also fails (e.g. template failed due to 132001/131009)
+                const reported = primaryTemplateError || {
+                    errorCode: docCode,
+                    errorSubcode: docSubcode,
+                    errorMsg: docMsg,
+                    classified: docClassified,
+                };
+                return {
+                    success: false,
+                    status: 'FAILED',
+                    failureReason: `Meta API Error (${reported.errorCode}): ${reported.errorMsg}`,
+                    errorCode: reported.errorCode,
+                    errorSubcode: reported.errorSubcode,
+                    errorCategory: reported.classified.category,
+                    retryable: reported.classified.retryable,
+                };
             }
             const messageId = sendData.messages?.[0]?.id || `meta-doc-${Date.now()}`;
             return {
