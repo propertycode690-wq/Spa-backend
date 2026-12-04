@@ -9,6 +9,7 @@ import { HTTP_STATUS } from '../../config/constants';
 import { CompleteServiceInput, AuthContextUser } from './serviceCompletion.types';
 import { stockService } from '../stock/stock.service';
 import { whatsappService } from '../whatsapp/whatsapp.service';
+import { clientClassificationService } from '../clients/clientClassification.service';
 import { logger } from '../../utils/logger';
 
 export class ServiceCompletionService {
@@ -205,6 +206,13 @@ export class ServiceCompletionService {
           error: err?.message || String(err),
         });
       });
+
+      if (appointment.clientId) {
+        clientClassificationService.triggerAsyncClassification(
+          appointment.clientId,
+          'serviceCompletion.completeService'
+        );
+      }
     }
 
     return {

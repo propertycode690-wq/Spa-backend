@@ -284,12 +284,20 @@ export declare class InfluencersService {
         clientPhone: string | null;
         subtotal: Prisma.Decimal;
         discount: Prisma.Decimal;
+        loyaltyDiscount: Prisma.Decimal;
+        manualDiscountType: string | null;
+        manualDiscountValue: Prisma.Decimal;
+        manualDiscountAmount: Prisma.Decimal;
         total: Prisma.Decimal;
         pointsEarned: number;
         pointsRedeemed: number;
         promoCodeId: string | null;
         promoDiscount: Prisma.Decimal;
         vipDiscount: Prisma.Decimal;
+        cancelledAt: Date | null;
+        cancelledById: string | null;
+        cancellationReason: string | null;
+        refundedAmount: Prisma.Decimal;
     }>;
     generateCommissionForInvoice(invoiceId: string, tx?: Prisma.TransactionClient): Promise<{
         id: string;

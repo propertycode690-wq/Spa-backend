@@ -13,6 +13,12 @@
  */
 import { ClientType, UpdateClientTypeInput, ClassificationResult, AuthContextUser } from './clients.types';
 export declare class ClientClassificationService {
+    private inFlightClassifications;
+    /**
+     * Fire-and-forget post-transaction classification trigger.
+     * Deduplicated per clientId via classifyClient concurrency guard.
+     */
+    triggerAsyncClassification(clientId: string | null | undefined, sourceContext: string): void;
     /**
      * Calculate verified eligible spend and paid visits for a client.
      * Prevents duplicate counting of invoices and excludes full refunds.
@@ -39,8 +45,11 @@ export declare class ClientClassificationService {
     };
     /**
      * Classify a single client and persist metrics & audit logs if changed.
+     * Serializes concurrent calls for the same clientId to prevent duplicate
+     * audit logs and duplicate WhatsApp reclassification messages.
      */
     classifyClient(clientId: string): Promise<ClassificationResult>;
+    private runClassifyClient;
     /**
      * Run classification for ALL active clients (Midnight Cron or manual execution).
      */

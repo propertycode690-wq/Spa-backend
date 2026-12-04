@@ -22,8 +22,8 @@ router.patch('/:id/preferences', (0, roleMiddleware_1.allowRoles)('MANAGER', 'RE
 router.get('/:id/preferences-audit', (0, roleMiddleware_1.allowRoles)('MANAGER', 'RECEPTION', 'MARKETER'), (req, res, next) => clients_controller_1.clientsController.getPreferencesAudit(req, res, next));
 // POST /api/v1/clients/run-classification — Run Classification on demand (Manager)
 router.post('/run-classification', (0, roleMiddleware_1.allowRoles)('MANAGER'), (req, res, next) => clients_controller_1.clientsController.runClassification(req, res, next));
-// PATCH /api/v1/clients/:id/client-type — Manual Client Type Override (Manager, Reception, Marketer)
-router.patch('/:id/client-type', (0, roleMiddleware_1.allowRoles)('MANAGER', 'RECEPTION', 'MARKETER'), (req, res, next) => clients_controller_1.clientsController.updateClientType(req, res, next));
+// PATCH /api/v1/clients/:id/client-type — Manual Client Type Override (Manager ONLY per gap audit Module 11)
+router.patch('/:id/client-type', (0, roleMiddleware_1.allowRoles)('MANAGER'), (req, res, next) => clients_controller_1.clientsController.updateClientType(req, res, next));
 // GET /api/v1/clients/:id/type-audit — Client Type Classification Audit History (Manager, Reception, Marketer)
 router.get('/:id/type-audit', (0, roleMiddleware_1.allowRoles)('MANAGER', 'RECEPTION', 'MARKETER'), (req, res, next) => clients_controller_1.clientsController.getClientTypeAudit(req, res, next));
 // PATCH /api/v1/clients/:id/status — Set Status (Manager, Reception)

@@ -59,6 +59,21 @@ export declare class WhatsAppService {
      */
     compileTemplate(template: string, placeholders: Record<string, string | number>): string;
     /**
+     * Normalize client preferred language to 'EN' | 'FR' | 'BOTH' (default 'FR').
+     */
+    normalizeLanguage(lang?: string | null): 'EN' | 'FR' | 'BOTH';
+    /**
+     * Resolve client preferred language from DB (defaults to 'FR').
+     */
+    private getClientLanguage;
+    /**
+     * Compile an automation template setting according to preferred language ('EN' | 'FR' | 'BOTH').
+     * - FR strictly uses templateFr (no English fallback — dispatchMessage enforces blocking if missing).
+     * - EN uses templateEn || template.
+     * - BOTH combines FR and EN messages in a single delivery so multi-guard idempotency stays intact.
+     */
+    private compileLocalizedMessage;
+    /**
      * Core dispatch logic with strict idempotency check and audit logging.
      */
     dispatchMessage(params: {
@@ -73,6 +88,7 @@ export declare class WhatsAppService {
         templateVariables?: (string | number)[];
         templateLanguage?: string;
         skipActiveCheck?: boolean;
+        isStaffMessage?: boolean;
     }): Promise<{
         alreadySent: boolean;
         log: {
@@ -528,6 +544,76 @@ export declare class WhatsAppService {
         alreadySent: boolean;
         log: null;
         error: string;
+    }>;
+    /**
+     * Post-first-visit welcome sent when a PROSPECT becomes a NEW client
+     */
+    triggerNewClientWelcome(clientId: string): Promise<{
+        alreadySent: boolean;
+        log: {
+            message: string;
+            id: string;
+            createdAt: Date;
+            updatedAt: Date;
+            status: import(".prisma/client").$Enums.WhatsAppMessageStatus;
+            failureReason: string | null;
+            providerMessageId: string | null;
+            sentAt: Date | null;
+            idempotencyKey: string;
+            clientId: string | null;
+            appointmentId: string | null;
+            invoiceId: string | null;
+            recipientPhone: string;
+            automationType: import(".prisma/client").$Enums.WhatsAppAutomationType | null;
+            scheduledFor: Date | null;
+        };
+    } | {
+        alreadySent: boolean;
+        log: null;
+        error: string;
+    }>;
+    /**
+     * Second-visit encouragement offer sent to NEW clients after waiting threshold (default 7 days)
+     */
+    triggerNewClientSecondOffer(clientId: string): Promise<{
+        alreadySent: boolean;
+        log: {
+            message: string;
+            id: string;
+            createdAt: Date;
+            updatedAt: Date;
+            status: import(".prisma/client").$Enums.WhatsAppMessageStatus;
+            failureReason: string | null;
+            providerMessageId: string | null;
+            sentAt: Date | null;
+            idempotencyKey: string;
+            clientId: string | null;
+            appointmentId: string | null;
+            invoiceId: string | null;
+            recipientPhone: string;
+            automationType: import(".prisma/client").$Enums.WhatsAppAutomationType | null;
+            scheduledFor: Date | null;
+        };
+    } | {
+        alreadySent: boolean;
+        log: null;
+        error: string;
+    }>;
+    /**
+     * Batch processor for NEW_CLIENT_SECOND_OFFER:
+     * Sends once per eligible NEW client whose first visit occurred >= timing days ago (default 7d)
+     * and within the 30-day NEW window, provided they have not booked a follow-up appointment.
+     */
+    processNewClientSecondOffers(targetClientId?: string): Promise<{
+        processedCount: number;
+        sentCount: number;
+        skippedCount: number;
+        reason: string;
+    } | {
+        processedCount: number;
+        sentCount: number;
+        skippedCount: number;
+        reason?: undefined;
     }>;
     /**
      * 10. Custom / Direct templated dispatch

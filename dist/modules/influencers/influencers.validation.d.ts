@@ -149,8 +149,8 @@ export declare const reverseCommissionSchema: z.ZodObject<{
 }, {
     invoiceId: string;
     reason?: string | null | undefined;
-    isPartial?: boolean | undefined;
     refundedAmount?: number | undefined;
+    isPartial?: boolean | undefined;
     totalInvoiceAmount?: number | undefined;
 }>;
 //# sourceMappingURL=influencers.validation.d.ts.map

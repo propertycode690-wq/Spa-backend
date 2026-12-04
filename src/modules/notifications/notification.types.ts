@@ -18,12 +18,24 @@ export interface NotificationPayload {
   metadata?: Record<string, any>;
 }
 
+export type MetaErrorCategory =
+  | 'PERMANENT_TEMPLATE'
+  | 'PERMANENT_PARAM'
+  | 'PERMANENT_AUTH'
+  | 'PERMANENT_RESTRICTION'
+  | 'PERMANENT_RECIPIENT'
+  | 'TRANSIENT';
+
 export interface NotificationDeliveryResult {
   success: boolean;
   status: NotificationDeliveryStatus;
   providerMessageId?: string;
   failureReason?: string;
   sentAt?: Date | null;
+  errorCode?: number | string;
+  errorSubcode?: number;
+  errorCategory?: MetaErrorCategory;
+  retryable?: boolean;
 }
 
 /**

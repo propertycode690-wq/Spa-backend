@@ -174,9 +174,22 @@ export class WhatsAppController {
       const { invoiceId, phone } = req.body;
       if (!invoiceId) throw new AppError('invoiceId is required', HTTP_STATUS.BAD_REQUEST);
       const result = await whatsappService.sendInvoicePdf(invoiceId, phone);
+      if (!result.success) {
+        const statusCode =
+          result.errorCategory === 'PERMANENT_PARAM' || result.errorCategory === 'PERMANENT_TEMPLATE'
+            ? HTTP_STATUS.BAD_REQUEST
+            : 502;
+        res.status(statusCode).json({
+          success: false,
+          message: result.failureReason || 'Failed to deliver PDF Receipt via WhatsApp',
+          data: result,
+        });
+        return;
+      }
+
       res.status(HTTP_STATUS.OK).json({
-        success: result.success,
-        message: result.success ? 'PDF Receipt delivered to WhatsApp' : 'Failed to deliver PDF Receipt',
+        success: true,
+        message: 'PDF Receipt delivered to WhatsApp',
         data: result,
       });
     } catch (error) {
@@ -189,9 +202,28 @@ export class WhatsAppController {
       const { invoiceId, phone } = req.body;
       if (!invoiceId) throw new AppError('invoiceId is required', HTTP_STATUS.BAD_REQUEST);
       const result = await whatsappService.sendInvoiceFeedback(invoiceId, phone);
+      const logStatus = result.log?.status;
+      if (logStatus === 'FAILED') {
+        res.status(502).json({
+          success: false,
+          message: result.log?.failureReason || 'Failed to dispatch feedback link via WhatsApp',
+          data: result,
+        });
+        return;
+      }
+      if (logStatus === 'SKIPPED') {
+        res.status(HTTP_STATUS.OK).json({
+          success: false,
+          skipped: true,
+          message: result.log?.failureReason || 'Feedback dispatch skipped by pre-flight policy',
+          data: result,
+        });
+        return;
+      }
+
       res.status(HTTP_STATUS.OK).json({
         success: true,
-        message: 'Feedback link dispatched to WhatsApp',
+        message: result.alreadySent ? 'Feedback link was already sent' : 'Feedback link dispatched to WhatsApp',
         data: result,
       });
     } catch (error) {
@@ -231,6 +263,19 @@ export class WhatsAppController {
       res.status(HTTP_STATUS.OK).json({
         success: true,
         message: 'Rebooking reminders processed',
+        data,
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async triggerNewClientSecondOffer(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const data = await whatsappService.processNewClientSecondOffers(req.body?.clientId);
+      res.status(HTTP_STATUS.OK).json({
+        success: true,
+        message: 'New client second-visit offers processed',
         data,
       });
     } catch (error) {
@@ -387,9 +432,9 @@ export class WhatsAppController {
   async testSendHoliday(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const idOrCode = getParamId(req, 'id');
-      const { phone, clientName } = req.body;
+      const { phone, clientName, language } = req.body;
       const targetPhone = phone || whatsappService.getBossPhoneNumber() || '+237676761349';
-      const result = await holidayService.testSendGreeting(idOrCode, targetPhone, clientName);
+      const result = await holidayService.testSendGreeting(idOrCode, targetPhone, clientName, language);
       res.status(result.success ? HTTP_STATUS.OK : HTTP_STATUS.BAD_REQUEST).json({
         success: result.success,
         message: result.success ? `Test greeting sent successfully to ${targetPhone}!` : `Failed to send test greeting: ${result.error || 'Provider rejected message'}`,

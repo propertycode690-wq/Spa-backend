@@ -10,6 +10,7 @@ import {
   AuthContextUser,
 } from './appointments.types';
 import { whatsappService } from '../whatsapp/whatsapp.service';
+import { clientClassificationService } from '../clients/clientClassification.service';
 import { logger } from '../../utils/logger';
 
 // Helper: convert "HH:MM" to total minutes from midnight
@@ -469,6 +470,15 @@ export class AppointmentsService {
       },
     });
 
+    if (hasScheduleChange) {
+      whatsappService.triggerAppointmentRescheduled(updated.id).catch((err) => {
+        logger.error('[Appointments] WhatsApp reschedule notification failed (non-blocking)', {
+          appointmentId: updated.id,
+          error: err?.message || String(err),
+        });
+      });
+    }
+
     return this.getAppointmentById(updated.id, authUser);
   }
 
@@ -568,6 +578,13 @@ export class AppointmentsService {
       });
     });
 
+    if (newStatus === AppointmentStatus.COMPLETED && appointment.clientId) {
+      clientClassificationService.triggerAsyncClassification(
+        appointment.clientId,
+        'appointments.changeAppointmentStatus'
+      );
+    }
+
     return this.getAppointmentById(id, authUser);
   }
 
@@ -618,6 +635,13 @@ export class AppointmentsService {
           details: `Appointment on ${appointment.appointmentDate.toISOString().split('T')[0]} at ${appointment.appointmentTime} cancelled by ${authUser.role}`,
           performedBy: authUser.id,
         },
+      });
+    });
+
+    whatsappService.triggerAppointmentCancelled(id).catch((err) => {
+      logger.error('[Appointments] WhatsApp cancellation notification failed (non-blocking)', {
+        appointmentId: id,
+        error: err?.message || String(err),
       });
     });
 

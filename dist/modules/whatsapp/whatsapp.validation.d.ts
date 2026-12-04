@@ -1,6 +1,8 @@
 import { z } from 'zod';
 export declare const updateAutomationSchema: z.ZodObject<{
     template: z.ZodOptional<z.ZodString>;
+    templateEn: z.ZodOptional<z.ZodString>;
+    templateFr: z.ZodOptional<z.ZodString>;
     isActive: z.ZodOptional<z.ZodBoolean>;
     enabled: z.ZodOptional<z.ZodBoolean>;
     timing: z.ZodOptional<z.ZodNullable<z.ZodString>>;
@@ -8,12 +10,16 @@ export declare const updateAutomationSchema: z.ZodObject<{
 }, "strip", z.ZodTypeAny, {
     isActive?: boolean | undefined;
     template?: string | undefined;
+    templateEn?: string | undefined;
+    templateFr?: string | undefined;
     timing?: string | null | undefined;
     enabled?: boolean | undefined;
     scheduleTime?: string | null | undefined;
 }, {
     isActive?: boolean | undefined;
     template?: string | undefined;
+    templateEn?: string | undefined;
+    templateFr?: string | undefined;
     timing?: string | null | undefined;
     enabled?: boolean | undefined;
     scheduleTime?: string | null | undefined;

@@ -11,6 +11,17 @@ export declare class CommissionsService {
      */
     generateCommissionsForInvoice(invoiceId: string, txClient?: Prisma.TransactionClient): Promise<void>;
     /**
+     * Reverses or proportionally scales TechnicianCommission & EmployeeCommission records
+     * when an invoice is cancelled or refunded (full or partial).
+     */
+    reverseCommissionsOnRefundOrCancel(input: {
+        invoiceId: string;
+        isPartial?: boolean;
+        keepRatio?: number;
+        reason?: string;
+        performedById?: string;
+    }, tx?: Prisma.TransactionClient): Promise<void>;
+    /**
      * Generates EmployeeCommission for the employee / marketer who introduced the client.
      * - Looks up client.introducedByEmployeeId from the invoice's client.
      * - For MARKETER:

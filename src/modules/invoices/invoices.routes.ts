@@ -25,6 +25,13 @@ router.get(
   (req, res, next) => invoicesController.getPendingInvoices(req, res, next)
 );
 
+// GET /api/v1/invoices/refunds — Global refund history & audit list (MANAGER only)
+router.get(
+  '/refunds',
+  allowRoles('MANAGER'),
+  (req, res, next) => invoicesController.getAllRefunds(req, res, next)
+);
+
 // GET /api/v1/invoices — List all invoices (Manager, Reception, Technician, Marketer)
 router.get(
   '/',
@@ -32,11 +39,37 @@ router.get(
   (req, res, next) => invoicesController.getInvoices(req, res, next)
 );
 
+// GET /api/v1/invoices/:id/refunds — List refunds & refundable summary for an invoice (Manager, Reception)
+router.get(
+  '/:id/refunds',
+  allowRoles('MANAGER', 'RECEPTION'),
+  (req, res, next) => invoicesController.getInvoiceRefunds(req, res, next)
+);
+
 // GET /api/v1/invoices/:id — Get single invoice (Manager, Reception, Technician, Marketer)
 router.get(
   '/:id',
   allowRoles('MANAGER', 'RECEPTION', 'TECHNICIAN', 'MARKETER'),
   (req, res, next) => invoicesController.getInvoiceById(req, res, next)
+);
+
+// MANAGER ONLY: Invoice Cancellation & Customer Refunds
+router.post(
+  '/:id/cancel',
+  allowRoles('MANAGER'),
+  (req, res, next) => invoicesController.cancelInvoice(req, res, next)
+);
+
+router.post(
+  '/:id/refund',
+  allowRoles('MANAGER'),
+  (req, res, next) => invoicesController.createRefund(req, res, next)
+);
+
+router.patch(
+  '/:id/refunds/:refundId',
+  allowRoles('MANAGER'),
+  (req, res, next) => invoicesController.updateRefundStatus(req, res, next)
 );
 
 // RBAC: MANAGER & RECEPTION only for mutation routes. TECHNICIAN & CLEANER blocked.

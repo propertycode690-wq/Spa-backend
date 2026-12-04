@@ -10,56 +10,87 @@ const constants_1 = require("../../config/constants");
 const client_1 = require("@prisma/client");
 class ReportsService {
     /**
-     * Helper to resolve and parse date range from query parameters.
+     * Helper to parse a YYYY-MM-DD calendar date in Africa/Douala (UTC+1, no DST).
+     */
+    parseDoualaDateBounds(dateStr) {
+        const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr || '').trim());
+        if (!match)
+            return null;
+        const y = Number(match[1]);
+        const m = Number(match[2]);
+        const d = Number(match[3]);
+        // 00:00:00 WAT (UTC+1) = previous day 23:00:00Z; 23:59:59.999 WAT = same day 22:59:59.999Z
+        const start = new Date(Date.UTC(y, m - 1, d, 0, 0, 0, 0) - 60 * 60 * 1000);
+        const end = new Date(Date.UTC(y, m - 1, d, 23, 59, 59, 999) - 60 * 60 * 1000);
+        if (isNaN(start.getTime()) || isNaN(end.getTime()))
+            return null;
+        return { start, end };
+    }
+    /**
+     * Helper to resolve and parse date range from query parameters (Africa/Douala WAT).
      */
     parseDateRange(query) {
         const now = new Date();
+        const doualaTodayStr = new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Africa/Douala',
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+        }).format(now);
+        const todayBounds = this.parseDoualaDateBounds(doualaTodayStr);
         const period = query.period || 'monthly';
         let startDate;
         let endDate;
         if (period === 'today') {
-            startDate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-            endDate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+            startDate = todayBounds.start;
+            endDate = todayBounds.end;
         }
         else if (period === 'weekly' || period === '7d') {
-            startDate = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-            startDate.setHours(0, 0, 0, 0);
-            endDate = new Date(now);
-            endDate.setHours(23, 59, 59, 999);
+            startDate = new Date(todayBounds.start.getTime() - 7 * 24 * 60 * 60 * 1000);
+            endDate = todayBounds.end;
         }
         else if (period === 'monthly' || period === '30d') {
-            startDate = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-            startDate.setHours(0, 0, 0, 0);
-            endDate = new Date(now);
-            endDate.setHours(23, 59, 59, 999);
+            startDate = new Date(todayBounds.start.getTime() - 30 * 24 * 60 * 60 * 1000);
+            endDate = todayBounds.end;
         }
         else if (period === 'custom') {
             if (!query.startDate) {
                 throw new errorHandler_1.AppError('startDate is required for custom date range', constants_1.HTTP_STATUS.BAD_REQUEST);
             }
-            startDate = new Date(query.startDate);
-            if (isNaN(startDate.getTime())) {
-                throw new errorHandler_1.AppError('Invalid startDate format', constants_1.HTTP_STATUS.BAD_REQUEST);
-            }
-            startDate.setHours(0, 0, 0, 0);
-            if (query.endDate) {
-                endDate = new Date(query.endDate);
-                if (isNaN(endDate.getTime())) {
-                    throw new errorHandler_1.AppError('Invalid endDate format', constants_1.HTTP_STATUS.BAD_REQUEST);
-                }
-                endDate.setHours(23, 59, 59, 999);
+            const startBounds = this.parseDoualaDateBounds(query.startDate);
+            if (startBounds) {
+                startDate = startBounds.start;
             }
             else {
-                endDate = new Date(now);
-                endDate.setHours(23, 59, 59, 999);
+                startDate = new Date(query.startDate);
+                if (isNaN(startDate.getTime())) {
+                    throw new errorHandler_1.AppError('Invalid startDate format', constants_1.HTTP_STATUS.BAD_REQUEST);
+                }
+                startDate.setHours(0, 0, 0, 0);
+            }
+            if (query.endDate) {
+                const endBounds = this.parseDoualaDateBounds(query.endDate);
+                if (endBounds) {
+                    endDate = endBounds.end;
+                }
+                else {
+                    endDate = new Date(query.endDate);
+                    if (isNaN(endDate.getTime())) {
+                        throw new errorHandler_1.AppError('Invalid endDate format', constants_1.HTTP_STATUS.BAD_REQUEST);
+                    }
+                    endDate.setHours(23, 59, 59, 999);
+                }
+            }
+            else {
+                endDate = todayBounds.end;
             }
             if (startDate > endDate) {
                 throw new errorHandler_1.AppError('startDate cannot be after endDate', constants_1.HTTP_STATUS.BAD_REQUEST);
             }
         }
         else {
-            startDate = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-            endDate = new Date(now);
+            startDate = new Date(todayBounds.start.getTime() - 30 * 24 * 60 * 60 * 1000);
+            endDate = todayBounds.end;
         }
         return { startDate, endDate, period };
     }
@@ -68,10 +99,40 @@ class ReportsService {
      */
     async getDashboardSummary(query, authUser) {
         const { startDate, endDate, period } = this.parseDateRange(query);
-        // Total revenue from Payment table in date range
+        // Gross revenue from valid Payment rows in date range (excludes FAILED payments and CANCELLED invoices)
         const paymentAgg = await database_1.default.payment.aggregate({
             where: {
                 paidAt: {
+                    gte: startDate,
+                    lte: endDate,
+                },
+                status: { not: client_1.PaymentStatus.FAILED },
+                invoice: {
+                    status: { not: client_1.InvoiceStatus.CANCELLED },
+                },
+            },
+            _sum: {
+                amount: true,
+            },
+        });
+        let grossRevenue = Number(paymentAgg._sum.amount || 0);
+        // Also include any invoices marked PAID / PARTIALLY_REFUNDED in date range without a separate payment row
+        const orphanedPaidInvoices = await database_1.default.invoice.findMany({
+            where: {
+                date: { gte: startDate, lte: endDate },
+                status: { in: [client_1.InvoiceStatus.PAID, client_1.InvoiceStatus.PARTIALLY_REFUNDED] },
+                payments: { none: {} },
+            },
+            select: { total: true },
+        });
+        for (const inv of orphanedPaidInvoices) {
+            grossRevenue += Number(inv.total || 0);
+        }
+        // Deduct completed customer refunds processed in date range
+        const refundAgg = await database_1.default.invoiceRefund.aggregate({
+            where: {
+                status: client_1.RefundStatus.COMPLETED,
+                refundedAt: {
                     gte: startDate,
                     lte: endDate,
                 },
@@ -80,19 +141,8 @@ class ReportsService {
                 amount: true,
             },
         });
-        let totalRevenue = Number(paymentAgg._sum.amount || 0);
-        // Also include any invoices marked PAID in date range without a separate payment row
-        const orphanedPaidInvoices = await database_1.default.invoice.findMany({
-            where: {
-                date: { gte: startDate, lte: endDate },
-                status: client_1.InvoiceStatus.PAID,
-                payments: { none: {} },
-            },
-            select: { total: true },
-        });
-        for (const inv of orphanedPaidInvoices) {
-            totalRevenue += Number(inv.total || 0);
-        }
+        const totalRefunded = Number(refundAgg._sum.amount || 0);
+        const totalRevenue = Math.max(0, Number((grossRevenue - totalRefunded).toFixed(2)));
         // Total appointments in date range
         const totalAppointments = await database_1.default.appointment.count({
             where: {
@@ -102,8 +152,8 @@ class ReportsService {
                 },
             },
         });
-        // Completed services in date range (both appointment services AND walk-in invoice services)
-        const appointmentServicesCount = await database_1.default.appointmentService.count({
+        // Completed services in date range (exclude CANCELLED/REFUNDED invoices)
+        const completedApptServices = await database_1.default.appointmentService.findMany({
             where: {
                 status: client_1.AppointmentServiceStatus.COMPLETED,
                 completedAt: {
@@ -111,14 +161,37 @@ class ReportsService {
                     lte: endDate,
                 },
             },
+            select: {
+                appointment: {
+                    select: {
+                        status: true,
+                        invoice: { select: { status: true, cancelledAt: true } },
+                    },
+                },
+                invoiceItem: {
+                    select: {
+                        invoice: { select: { status: true, cancelledAt: true } },
+                    },
+                },
+            },
         });
+        const appointmentServicesCount = completedApptServices.filter((svc) => {
+            if (svc.appointment?.status === client_1.AppointmentStatus.CANCELLED)
+                return false;
+            const linkedInv = svc.invoiceItem?.invoice || svc.appointment?.invoice;
+            if (linkedInv && (linkedInv.status === client_1.InvoiceStatus.CANCELLED || linkedInv.status === client_1.InvoiceStatus.REFUNDED || linkedInv.cancelledAt)) {
+                return false;
+            }
+            return true;
+        }).length;
         const walkInInvoiceServicesCount = await database_1.default.invoiceItem.count({
             where: {
                 itemType: client_1.InvoiceItemType.SERVICE,
                 appointmentServiceId: null,
                 invoice: {
                     date: { gte: startDate, lte: endDate },
-                    status: client_1.InvoiceStatus.PAID,
+                    status: { in: [client_1.InvoiceStatus.PAID, client_1.InvoiceStatus.PARTIALLY_REFUNDED] },
+                    cancelledAt: null,
                 },
             },
         });
@@ -142,11 +215,15 @@ class ReportsService {
             const remaining = Math.max(0, Number(inv.total) - paidSum);
             pendingAmount += remaining;
         }
-        // Commissions (Sensitive: only included for MANAGER)
+        // Commissions (Sensitive: only included for MANAGER; exclude cancelled/refunded invoices)
         let totalCommissions = undefined;
         if (authUser.role === 'MANAGER') {
             const commsAgg = await database_1.default.technicianCommission.aggregate({
                 where: {
+                    invoice: {
+                        status: { in: [client_1.InvoiceStatus.PAID, client_1.InvoiceStatus.PARTIALLY_REFUNDED] },
+                        cancelledAt: null,
+                    },
                     createdAt: {
                         gte: startDate,
                         lte: endDate,
@@ -166,6 +243,8 @@ class ReportsService {
             },
             cards: {
                 totalRevenue,
+                grossRevenue,
+                totalRefunded,
                 totalAppointments,
                 completedServices,
                 activeClients,
@@ -182,17 +261,21 @@ class ReportsService {
      */
     async getRevenueReport(query) {
         const { startDate, endDate, period } = this.parseDateRange(query);
-        // Aggregate payments in range
+        // Aggregate valid payments in range (exclude FAILED payments & CANCELLED invoices)
         const payments = await database_1.default.payment.findMany({
             where: {
                 paidAt: {
                     gte: startDate,
                     lte: endDate,
                 },
+                status: { not: client_1.PaymentStatus.FAILED },
+                invoice: {
+                    status: { not: client_1.InvoiceStatus.CANCELLED },
+                },
             },
             orderBy: { paidAt: 'asc' },
         });
-        let totalRevenue = 0;
+        let grossRevenue = 0;
         const methodCounts = {
             CASH: { count: 0, amount: 0 },
             MTN_MOMO: { count: 0, amount: 0 },
@@ -201,7 +284,7 @@ class ReportsService {
         const timelineMap = new Map();
         for (const p of payments) {
             const amt = Number(p.amount);
-            totalRevenue += amt;
+            grossRevenue += amt;
             if (methodCounts[p.paymentMethod]) {
                 methodCounts[p.paymentMethod].count += 1;
                 methodCounts[p.paymentMethod].amount += amt;
@@ -216,14 +299,14 @@ class ReportsService {
         const orphanedPaidInvoices = await database_1.default.invoice.findMany({
             where: {
                 date: { gte: startDate, lte: endDate },
-                status: client_1.InvoiceStatus.PAID,
+                status: { in: [client_1.InvoiceStatus.PAID, client_1.InvoiceStatus.PARTIALLY_REFUNDED] },
                 payments: { none: {} },
             },
             select: { total: true, date: true },
         });
         for (const inv of orphanedPaidInvoices) {
             const amt = Number(inv.total || 0);
-            totalRevenue += amt;
+            grossRevenue += amt;
             methodCounts.CASH.count += 1;
             methodCounts.CASH.amount += amt;
             const dateKey = inv.date.toISOString().split('T')[0];
@@ -232,15 +315,39 @@ class ReportsService {
             existing.count += 1;
             timelineMap.set(dateKey, existing);
         }
+        // Deduct completed customer refunds in date range
+        const completedRefunds = await database_1.default.invoiceRefund.findMany({
+            where: {
+                status: client_1.RefundStatus.COMPLETED,
+                refundedAt: {
+                    gte: startDate,
+                    lte: endDate,
+                },
+            },
+            orderBy: { refundedAt: 'asc' },
+        });
+        let totalRefunded = 0;
+        for (const r of completedRefunds) {
+            const amt = Number(r.amount || 0);
+            totalRefunded += amt;
+            if (methodCounts[r.refundMethod]) {
+                methodCounts[r.refundMethod].amount = Math.max(0, methodCounts[r.refundMethod].amount - amt);
+            }
+            const dateKey = (r.refundedAt || r.createdAt).toISOString().split('T')[0];
+            const existing = timelineMap.get(dateKey) || { amount: 0, count: 0 };
+            existing.amount = Math.max(0, existing.amount - amt);
+            timelineMap.set(dateKey, existing);
+        }
+        const totalRevenue = Math.max(0, Number((grossRevenue - totalRefunded).toFixed(2)));
         const paymentMethodBreakdown = Object.entries(methodCounts).map(([method, data]) => ({
             method: method,
             count: data.count,
-            amount: data.amount,
+            amount: Number(data.amount.toFixed(2)),
             percentage: totalRevenue > 0 ? Number(((data.amount / totalRevenue) * 100).toFixed(2)) : 0,
         }));
         const timeline = Array.from(timelineMap.entries()).map(([date, data]) => ({
             date,
-            amount: data.amount,
+            amount: Number(data.amount.toFixed(2)),
             transactionCount: data.count,
         }));
         return {
@@ -250,6 +357,9 @@ class ReportsService {
                 endDate: endDate.toISOString(),
             },
             totalRevenue,
+            grossRevenue: Number(grossRevenue.toFixed(2)),
+            totalRefunded: Number(totalRefunded.toFixed(2)),
+            refundCount: completedRefunds.length,
             totalTransactions: payments.length,
             paymentMethodBreakdown,
             timeline,
@@ -376,12 +486,12 @@ class ReportsService {
             select: { id: true, name: true, category: true, price: true, status: true },
             orderBy: { name: 'asc' },
         });
-        // 2. Fetch completed invoice items in date range
+        // 2. Fetch completed invoice items in date range (exclude CANCELLED and fully REFUNDED invoices)
         const invoiceItems = await database_1.default.invoiceItem.findMany({
             where: {
                 itemType: client_1.InvoiceItemType.SERVICE,
                 invoice: {
-                    status: { in: [client_1.InvoiceStatus.PAID, client_1.InvoiceStatus.PENDING_PAYMENT] },
+                    status: { in: [client_1.InvoiceStatus.PAID, client_1.InvoiceStatus.PARTIALLY_REFUNDED, client_1.InvoiceStatus.PENDING_PAYMENT] },
                     createdAt: { gte: startDate, lte: endDate },
                 },
             },
@@ -398,12 +508,15 @@ class ReportsService {
                 },
             },
         });
-        // 3. Fetch completed appointment services not linked to invoice items
+        // Exclude unlinked completed appointments that belong to cancelled appointments
         const completedAppointments = await database_1.default.appointmentService.findMany({
             where: {
                 status: client_1.AppointmentServiceStatus.COMPLETED,
                 completedAt: { gte: startDate, lte: endDate },
                 invoiceItem: null,
+                appointment: {
+                    status: { not: client_1.AppointmentStatus.CANCELLED },
+                },
             },
             select: {
                 id: true,
@@ -415,6 +528,9 @@ class ReportsService {
                 appointment: {
                     select: {
                         clientId: true,
+                        invoice: {
+                            select: { status: true, cancelledAt: true },
+                        },
                     },
                 },
             },
@@ -471,8 +587,12 @@ class ReportsService {
             const q = Math.max(1, Number(item.quantity) || 1);
             recordSale(item.serviceId, item.name, p, q, item.invoice?.clientId);
         }
-        // Process unlinked completed appointments
+        // Process unlinked completed appointments (exclude cancelled/refunded invoices)
         for (const appt of completedAppointments) {
+            const linkedInv = appt.appointment?.invoice;
+            if (linkedInv && (linkedInv.status === client_1.InvoiceStatus.CANCELLED || linkedInv.status === client_1.InvoiceStatus.REFUNDED || linkedInv.cancelledAt)) {
+                continue;
+            }
             const p = Number(appt.price) || 0;
             const sName = appt.service?.name || 'Spa Service';
             recordSale(appt.serviceId, sName, p, 1, appt.appointment?.clientId);
@@ -564,19 +684,37 @@ class ReportsService {
             }
             targetTechnicianId = authUser.id;
         }
-        // Fetch technicians
+        // Fetch technicians (or specific staff member if requested by ID)
         const technicians = await database_1.default.user.findMany({
-            where: {
-                role: { name: 'TECHNICIAN' },
-                id: targetTechnicianId ? targetTechnicianId : undefined,
-            },
+            where: targetTechnicianId
+                ? { id: targetTechnicianId }
+                : { role: { name: 'TECHNICIAN' } },
             include: {
                 staffProfile: true,
             },
         });
+        const includeDetails = Boolean(targetTechnicianId);
+        const canViewCommission = authUser.role === 'MANAGER' || authUser.role === 'TECHNICIAN';
+        const getInvoiceNetFactor = (inv) => {
+            if (!inv)
+                return 1;
+            if (inv.status === client_1.InvoiceStatus.CANCELLED || inv.status === client_1.InvoiceStatus.REFUNDED || inv.cancelledAt) {
+                return 0;
+            }
+            if (inv.status !== client_1.InvoiceStatus.PARTIALLY_REFUNDED)
+                return 1;
+            const validPaid = (inv.payments || [])
+                .filter((p) => p.status !== client_1.PaymentStatus.FAILED)
+                .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+            const basePaid = validPaid > 0 ? validPaid : Number(inv.total || 0);
+            const refunded = Number(inv.refundedAmount || 0);
+            if (basePaid <= 0)
+                return 1;
+            return Math.max(0, Math.min(1, (basePaid - refunded) / basePaid));
+        };
         const performanceList = [];
         for (const tech of technicians) {
-            // Completed services from both appointments AND paid invoices
+            // Completed services from both appointments AND active paid/partially refunded invoices
             const [appointmentServices, invoiceServices] = await Promise.all([
                 database_1.default.appointmentService.findMany({
                     where: {
@@ -587,7 +725,44 @@ class ReportsService {
                             lte: endDate,
                         },
                     },
-                    select: { price: true },
+                    include: {
+                        service: { select: { name: true, category: true } },
+                        appointment: {
+                            select: {
+                                status: true,
+                                client: { select: { name: true } },
+                                invoice: {
+                                    select: {
+                                        id: true,
+                                        invoiceNumber: true,
+                                        status: true,
+                                        cancelledAt: true,
+                                        total: true,
+                                        refundedAmount: true,
+                                        payments: { select: { amount: true, status: true } },
+                                    },
+                                },
+                            },
+                        },
+                        invoiceItem: {
+                            select: {
+                                id: true,
+                                invoice: {
+                                    select: {
+                                        id: true,
+                                        invoiceNumber: true,
+                                        status: true,
+                                        cancelledAt: true,
+                                        total: true,
+                                        refundedAmount: true,
+                                        clientName: true,
+                                        client: { select: { name: true } },
+                                        payments: { select: { amount: true, status: true } },
+                                    },
+                                },
+                            },
+                        },
+                    },
                 }),
                 database_1.default.invoiceItem.findMany({
                     where: {
@@ -596,31 +771,130 @@ class ReportsService {
                         appointmentServiceId: null,
                         invoice: {
                             date: { gte: startDate, lte: endDate },
-                            status: client_1.InvoiceStatus.PAID,
+                            status: { in: [client_1.InvoiceStatus.PAID, client_1.InvoiceStatus.PARTIALLY_REFUNDED] },
+                            cancelledAt: null,
                         },
                     },
-                    select: { price: true, quantity: true },
+                    include: {
+                        service: { select: { category: true } },
+                        invoice: {
+                            select: {
+                                id: true,
+                                invoiceNumber: true,
+                                status: true,
+                                date: true,
+                                createdAt: true,
+                                cancelledAt: true,
+                                total: true,
+                                refundedAmount: true,
+                                clientName: true,
+                                client: { select: { name: true } },
+                                payments: { select: { amount: true, status: true } },
+                            },
+                        },
+                    },
                 }),
             ]);
-            const servicesCompleted = appointmentServices.length +
-                invoiceServices.reduce((sum, it) => sum + (it.quantity || 1), 0);
-            const revenueGenerated = appointmentServices.reduce((acc, s) => acc + Number(s.price), 0) +
-                invoiceServices.reduce((acc, s) => acc + Number(s.price) * (s.quantity || 1), 0);
-            const averageTicket = servicesCompleted > 0 ? Math.round(revenueGenerated / servicesCompleted) : 0;
-            let commissionEarned = undefined;
-            // Sensitive financial data: Hide commission details from RECEPTION
-            if (authUser.role === 'MANAGER' || authUser.role === 'TECHNICIAN') {
-                const commsAgg = await database_1.default.technicianCommission.aggregate({
+            // Fetch commission rows for this technician on active invoices in date range
+            const activeCommissions = canViewCommission
+                ? await database_1.default.technicianCommission.findMany({
                     where: {
                         technicianId: tech.id,
-                        createdAt: {
-                            gte: startDate,
-                            lte: endDate,
+                        invoice: {
+                            status: { in: [client_1.InvoiceStatus.PAID, client_1.InvoiceStatus.PARTIALLY_REFUNDED] },
+                            cancelledAt: null,
                         },
+                        OR: [
+                            { invoice: { date: { gte: startDate, lte: endDate } } },
+                            { createdAt: { gte: startDate, lte: endDate } },
+                        ],
                     },
-                    _sum: { totalCommission: true },
-                });
-                commissionEarned = Number(commsAgg._sum.totalCommission || 0);
+                    select: {
+                        invoiceId: true,
+                        appointmentServiceId: true,
+                        totalCommission: true,
+                    },
+                })
+                : [];
+            const commissionByApptSvc = new Map();
+            const commissionsByInvoice = new Map();
+            let commissionEarnedTotal = 0;
+            for (const tc of activeCommissions) {
+                const amt = Number(tc.totalCommission || 0);
+                commissionEarnedTotal += amt;
+                if (tc.appointmentServiceId) {
+                    commissionByApptSvc.set(tc.appointmentServiceId, (commissionByApptSvc.get(tc.appointmentServiceId) || 0) + amt);
+                }
+                commissionsByInvoice.set(tc.invoiceId, (commissionsByInvoice.get(tc.invoiceId) || 0) + amt);
+            }
+            let servicesCompleted = 0;
+            let revenueGenerated = 0;
+            const serviceDetails = [];
+            for (const s of appointmentServices) {
+                if (s.appointment?.status === client_1.AppointmentStatus.CANCELLED)
+                    continue;
+                const linkedInvoice = s.invoiceItem?.invoice || s.appointment?.invoice;
+                const netFactor = getInvoiceNetFactor(linkedInvoice);
+                if (netFactor <= 0)
+                    continue;
+                const gross = Number(s.price || 0);
+                const net = Math.round(gross * netFactor * 100) / 100;
+                servicesCompleted += 1;
+                revenueGenerated += net;
+                if (includeDetails) {
+                    const itemComm = commissionByApptSvc.get(s.id);
+                    serviceDetails.push({
+                        id: s.id,
+                        source: 'APPOINTMENT',
+                        serviceName: s.service?.name || 'Spa Service',
+                        category: s.service?.category || null,
+                        clientName: s.invoiceItem?.invoice?.client?.name || s.invoiceItem?.invoice?.clientName || s.appointment?.client?.name || 'Walk in',
+                        invoiceId: linkedInvoice?.id || null,
+                        invoiceNumber: linkedInvoice?.invoiceNumber || null,
+                        invoiceStatus: linkedInvoice?.status || 'COMPLETED',
+                        quantity: 1,
+                        grossAmount: gross,
+                        netAmount: net,
+                        ...(canViewCommission && itemComm !== undefined ? { commissionEarned: itemComm } : {}),
+                        performedAt: (s.completedAt || new Date()).toISOString(),
+                    });
+                }
+            }
+            for (const it of invoiceServices) {
+                const netFactor = getInvoiceNetFactor(it.invoice);
+                if (netFactor <= 0)
+                    continue;
+                const qty = it.quantity || 1;
+                const gross = Number(it.price || 0) * qty;
+                const net = Math.round(gross * netFactor * 100) / 100;
+                servicesCompleted += qty;
+                revenueGenerated += net;
+                if (includeDetails) {
+                    serviceDetails.push({
+                        id: it.id,
+                        source: 'INVOICE',
+                        serviceName: it.name || 'Spa Service',
+                        category: it.service?.category || null,
+                        clientName: it.invoice?.client?.name || it.invoice?.clientName || 'Walk in',
+                        invoiceId: it.invoice?.id || null,
+                        invoiceNumber: it.invoice?.invoiceNumber || null,
+                        invoiceStatus: it.invoice?.status || 'PAID',
+                        quantity: qty,
+                        grossAmount: gross,
+                        netAmount: net,
+                        ...(canViewCommission && it.invoice?.id && commissionsByInvoice.has(it.invoice.id)
+                            ? { commissionEarned: commissionsByInvoice.get(it.invoice.id) }
+                            : {}),
+                        performedAt: (it.invoice?.createdAt || it.invoice?.date || new Date()).toISOString(),
+                    });
+                }
+            }
+            revenueGenerated = Math.round(revenueGenerated * 100) / 100;
+            const averageTicket = servicesCompleted > 0 ? Math.round(revenueGenerated / servicesCompleted) : 0;
+            // Sensitive financial data: Hide commission details from RECEPTION
+            const commissionEarned = canViewCommission ? Math.round(commissionEarnedTotal * 100) / 100 : undefined;
+            if (includeDetails) {
+                serviceDetails.sort((a, b) => new Date(b.performedAt).getTime() - new Date(a.performedAt).getTime());
             }
             performanceList.push({
                 technicianId: tech.id,
@@ -631,6 +905,7 @@ class ReportsService {
                 revenueGenerated,
                 ...(commissionEarned !== undefined && { commissionEarned }),
                 averageTicket,
+                ...(includeDetails && { serviceDetails }),
             });
         }
         // Sort by revenue generated descending

@@ -39,7 +39,6 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const express_1 = __importDefault(require("express"));
 const cors_1 = __importDefault(require("cors"));
 const helmet_1 = __importDefault(require("helmet"));
-const morgan_1 = __importDefault(require("morgan"));
 const env_1 = require("./config/env");
 const errorHandler_1 = require("./middleware/errorHandler");
 const rateLimiter_1 = require("./middleware/rateLimiter");
@@ -122,14 +121,13 @@ app.use(express_1.default.urlencoded({ extended: true, limit: '10mb' }));
 // Static uploads serving
 app.use('/uploads', express_1.default.static(path_1.default.resolve(__dirname, '../../uploads')));
 // ==================================================
-// Request Logging
+// Request Logging (Disabled to keep terminal output clean)
 // ==================================================
-if (env_1.env.NODE_ENV === 'development') {
-    app.use((0, morgan_1.default)('dev'));
-}
-else {
-    app.use((0, morgan_1.default)('combined'));
-}
+// if (env.NODE_ENV === 'development') {
+//   app.use(morgan('dev'));
+// } else {
+//   app.use(morgan('combined'));
+// }
 // ==================================================
 // Health Check Endpoint
 // ==================================================

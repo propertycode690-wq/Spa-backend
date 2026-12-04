@@ -10,6 +10,7 @@ const errorHandler_1 = require("../../middleware/errorHandler");
 const constants_1 = require("../../config/constants");
 const stock_service_1 = require("../stock/stock.service");
 const whatsapp_service_1 = require("../whatsapp/whatsapp.service");
+const clientClassification_service_1 = require("../clients/clientClassification.service");
 const logger_1 = require("../../utils/logger");
 class ServiceCompletionService {
     async completeService(appointmentServiceId, input, authUser) {
@@ -164,6 +165,9 @@ class ServiceCompletionService {
                     error: err?.message || String(err),
                 });
             });
+            if (appointment.clientId) {
+                clientClassification_service_1.clientClassificationService.triggerAsyncClassification(appointment.clientId, 'serviceCompletion.completeService');
+            }
         }
         return {
             id: appointmentService.id,

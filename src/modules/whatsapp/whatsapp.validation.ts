@@ -3,6 +3,8 @@ import { WhatsAppAutomationType, WhatsAppMessageStatus } from './whatsapp.types'
 
 export const updateAutomationSchema = z.object({
   template: z.string().min(1, 'Template cannot be empty').optional(),
+  templateEn: z.string().min(1, 'English template cannot be empty').optional(),
+  templateFr: z.string().min(1, 'French template cannot be empty').optional(),
   isActive: z.boolean().optional(),
   enabled: z.boolean().optional(),
   timing: z.string().nullable().optional(),

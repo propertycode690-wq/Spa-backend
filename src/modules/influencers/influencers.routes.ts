@@ -7,10 +7,10 @@ const router = Router();
 
 router.use(authMiddleware);
 
-// POST /api/v1/influencers — Create Influencer (Manager, Marketer)
+// POST /api/v1/influencers — Create Influencer (Manager, Marketer, Reception)
 router.post(
   '/',
-  allowRoles('MANAGER', 'MARKETER'),
+  allowRoles('MANAGER', 'MARKETER', 'RECEPTION'),
   (req, res, next) => influencersController.createInfluencer(req, res, next)
 );
 
@@ -28,10 +28,10 @@ router.get(
   (req, res, next) => influencersController.getPromoCodes(req, res, next)
 );
 
-// POST /api/v1/influencers/promo-codes — Create Promo Code (Manager, Marketer)
+// POST /api/v1/influencers/promo-codes — Create Promo Code (Manager, Marketer, Reception)
 router.post(
   '/promo-codes',
-  allowRoles('MANAGER', 'MARKETER'),
+  allowRoles('MANAGER', 'MARKETER', 'RECEPTION'),
   (req, res, next) => influencersController.createPromoCode(req, res, next)
 );
 
@@ -56,10 +56,10 @@ router.post(
   (req, res, next) => influencersController.applyPromoCode(req, res, next)
 );
 
-// GET /api/v1/influencers/payouts — List Payouts (Manager, Marketer)
+// GET /api/v1/influencers/payouts — List Payouts (Manager, Marketer, Reception)
 router.get(
   '/payouts',
-  allowRoles('MANAGER', 'MARKETER'),
+  allowRoles('MANAGER', 'MARKETER', 'RECEPTION'),
   (req, res, next) => influencersController.getPayouts(req, res, next)
 );
 
@@ -77,10 +77,10 @@ router.post(
   (req, res, next) => influencersController.reverseCommission(req, res, next)
 );
 
-// GET /api/v1/influencers/:id — Influencer Details (Manager, Marketer)
+// GET /api/v1/influencers/:id — Influencer Details (Manager, Marketer, Reception)
 router.get(
   '/:id',
-  allowRoles('MANAGER', 'MARKETER'),
+  allowRoles('MANAGER', 'MARKETER', 'RECEPTION'),
   (req, res, next) => influencersController.getInfluencerById(req, res, next)
 );
 

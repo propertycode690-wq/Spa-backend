@@ -3,7 +3,7 @@ import { PaymentMethod } from '@prisma/client';
 
 export const recordPaymentSchema = z.object({
   invoiceId: z.string({ required_error: 'invoiceId is required' }).uuid('Invalid invoiceId UUID'),
-  amount: z.number({ required_error: 'amount is required' }).positive('Payment amount must be greater than zero'),
+  amount: z.number({ required_error: 'amount is required' }).nonnegative('Payment amount cannot be negative'),
   paymentMethod: z.nativeEnum(PaymentMethod, {
     required_error: 'paymentMethod must be one of: CASH, MTN_MOMO, ORANGE_MONEY',
   }),

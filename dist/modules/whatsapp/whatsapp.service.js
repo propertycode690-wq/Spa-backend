@@ -108,6 +108,12 @@ class WhatsAppService {
             templateFr: 'Cher(e) client(e) VIP {clientName} ✨ Merci pour votre fidélité exceptionnelle chez OMEGA SPA. Nous avons le plaisir de vous offrir un accès privilégié à nos forfaits bien-être privés et offres exclusives.',
             timing: 'immediate',
         },
+        NEW_CLIENT_WELCOME: {
+            template: 'Welcome to the OMEGA SPA family {clientName}! ✨ Thank you for completing your first visit with us. Feel free to book your next wellness moment anytime — we look forward to seeing you again!',
+            templateEn: 'Welcome to the OMEGA SPA family {clientName}! ✨ Thank you for completing your first visit with us. Feel free to book your next wellness moment anytime — we look forward to seeing you again!',
+            templateFr: 'Bienvenue dans la famille OMEGA SPA {clientName} ! ✨ Merci pour votre première visite parmi nous. Réservez votre prochain moment de bien-être quand vous le souhaitez — à très bientôt !',
+            timing: 'immediate',
+        },
         NEW_CLIENT_SECOND_OFFER: {
             template: 'Hello {clientName}! ✨ We hope your first visit to OMEGA SPA was wonderful. To help keep your glow, enjoy 15% off your second visit within the next 14 days! We look forward to seeing you again.',
             templateEn: 'Hello {clientName}! ✨ We hope your first visit to OMEGA SPA was wonderful. To help keep your glow, enjoy 15% off your second visit within the next 14 days! We look forward to seeing you again.',
@@ -135,25 +141,41 @@ class WhatsAppService {
                 },
             },
         }).catch(() => { });
+        const existingList = await database_1.default.whatsAppAutomation.findMany();
+        const existingMap = new Map(existingList.map((item) => [item.type, item]));
         for (const [type, data] of Object.entries(this.defaultTemplates)) {
             if (!data)
                 continue;
             const autoType = type;
-            await database_1.default.whatsAppAutomation.upsert({
-                where: { type: autoType },
-                update: {
-                    templateEn: data.templateEn,
-                    templateFr: data.templateFr,
-                },
-                create: {
-                    type: autoType,
-                    template: data.template,
-                    templateEn: data.templateEn,
-                    templateFr: data.templateFr,
-                    timing: data.timing,
-                    isActive: true,
-                },
-            });
+            const existing = existingMap.get(autoType);
+            if (!existing) {
+                await database_1.default.whatsAppAutomation.create({
+                    data: {
+                        type: autoType,
+                        template: data.template,
+                        templateEn: data.templateEn,
+                        templateFr: data.templateFr,
+                        timing: data.timing,
+                        isActive: true,
+                    },
+                });
+            }
+            else {
+                // Only backfill missing/empty template fields; preserve customized templates across restarts
+                const patch = {};
+                if (!existing.template || !existing.template.trim())
+                    patch.template = data.template;
+                if (!existing.templateEn || !existing.templateEn.trim())
+                    patch.templateEn = data.templateEn;
+                if (!existing.templateFr || !existing.templateFr.trim())
+                    patch.templateFr = data.templateFr;
+                if (Object.keys(patch).length > 0) {
+                    await database_1.default.whatsAppAutomation.update({
+                        where: { type: autoType },
+                        data: patch,
+                    });
+                }
+            }
         }
     }
     /**
@@ -198,8 +220,13 @@ class WhatsAppService {
         const defaultData = this.defaultTemplates[type];
         // Module 2 Rule 6: Validate both English and French versions before activation
         if (activeFlag === true) {
-            const enVal = (input.templateEn !== undefined ? input.templateEn : input.template) || defaultData?.templateEn;
-            const frVal = input.templateFr !== undefined ? input.templateFr : defaultData?.templateFr;
+            const existing = await database_1.default.whatsAppAutomation.findUnique({ where: { type } });
+            const enVal = (input.templateEn !== undefined ? input.templateEn : input.template) ||
+                existing?.templateEn ||
+                existing?.template ||
+                defaultData?.templateEn;
+            const frVal = (input.templateFr !== undefined ? input.templateFr : existing?.templateFr) ||
+                defaultData?.templateFr;
             if (!enVal || !enVal.trim() || !frVal || !frVal.trim()) {
                 throw new errorHandler_1.AppError('Cannot activate template: Both English and French template versions must exist and be valid.', constants_1.HTTP_STATUS.BAD_REQUEST);
             }
@@ -240,10 +267,64 @@ class WhatsAppService {
         return notification_event_builder_1.notificationEventBuilder.compileTemplate(template, placeholders);
     }
     /**
+     * Normalize client preferred language to 'EN' | 'FR' | 'BOTH' (default 'FR').
+     */
+    normalizeLanguage(lang) {
+        const up = String(lang || 'FR').trim().toUpperCase();
+        if (up === 'EN' || up === 'ENGLISH')
+            return 'EN';
+        if (up === 'BOTH' || up === 'BILINGUAL')
+            return 'BOTH';
+        return 'FR';
+    }
+    /**
+     * Resolve client preferred language from DB (defaults to 'FR').
+     */
+    async getClientLanguage(clientId) {
+        if (!clientId)
+            return 'FR';
+        const client = await database_1.default.client.findUnique({
+            where: { id: clientId },
+            select: { preferredLanguage: true },
+        });
+        return this.normalizeLanguage(client?.preferredLanguage);
+    }
+    /**
+     * Compile an automation template setting according to preferred language ('EN' | 'FR' | 'BOTH').
+     * - FR strictly uses templateFr (no English fallback — dispatchMessage enforces blocking if missing).
+     * - EN uses templateEn || template.
+     * - BOTH combines FR and EN messages in a single delivery so multi-guard idempotency stays intact.
+     */
+    compileLocalizedMessage(setting, lang, placeholders) {
+        const enRaw = (setting.templateEn && setting.templateEn.trim()) ? setting.templateEn : setting.template;
+        const frRaw = (setting.templateFr && setting.templateFr.trim()) ? setting.templateFr : '';
+        if (lang === 'EN') {
+            return {
+                message: this.compileTemplate(enRaw, placeholders),
+                templateLanguage: 'en',
+            };
+        }
+        if (lang === 'FR') {
+            return {
+                message: frRaw ? this.compileTemplate(frRaw, placeholders) : '',
+                templateLanguage: 'fr',
+            };
+        }
+        const frCompiled = frRaw ? this.compileTemplate(frRaw, placeholders) : '';
+        const enCompiled = enRaw ? this.compileTemplate(enRaw, placeholders) : '';
+        const combined = frCompiled && enCompiled && frCompiled !== enCompiled
+            ? `${frCompiled}\n\n---\n\n${enCompiled}`
+            : (frCompiled || enCompiled);
+        return {
+            message: combined,
+            templateLanguage: frCompiled ? 'fr' : 'en',
+        };
+    }
+    /**
      * Core dispatch logic with strict idempotency check and audit logging.
      */
     async dispatchMessage(params) {
-        const { recipientPhone, message, idempotencyKey, automationType, clientId, appointmentId, invoiceId, templateName, templateVariables, templateLanguage, skipActiveCheck, } = params;
+        const { recipientPhone, message, idempotencyKey, automationType, clientId, appointmentId, invoiceId, templateName, templateVariables, templateLanguage, skipActiveCheck, isStaffMessage, } = params;
         // 1. Strict Idempotency Check: Verify if message already logged with this key
         const existingLog = await database_1.default.whatsAppMessageLog.findUnique({
             where: { idempotencyKey },
@@ -310,15 +391,10 @@ class WhatsAppService {
             }
         }
         // 2. Check client language and automation settings (Module 2 bilingual requirements)
-        let clientLang = 'FR';
-        if (clientId) {
-            const clientRecord = await database_1.default.client.findUnique({
-                where: { id: clientId },
-                select: { preferredLanguage: true },
-            });
-            if (clientRecord?.preferredLanguage) {
-                clientLang = clientRecord.preferredLanguage.toUpperCase();
-            }
+        // Staff-only messages must never inherit a customer's preferredLanguage.
+        let clientLang = isStaffMessage ? 'EN' : 'FR';
+        if (clientId && !isStaffMessage) {
+            clientLang = await this.getClientLanguage(clientId);
         }
         if (automationType && !skipActiveCheck) {
             const setting = await database_1.default.whatsAppAutomation.findUnique({
@@ -449,7 +525,8 @@ class WhatsAppService {
     async triggerBirthday(clientId, year = new Date().getFullYear()) {
         const event = await notification_event_builder_1.notificationEventBuilder.buildBirthdayEvent(clientId, year);
         const setting = await this.getAutomationByType(whatsapp_types_1.WhatsAppAutomationType.BIRTHDAY);
-        const message = this.compileTemplate(setting.template, event.placeholders);
+        const lang = await this.getClientLanguage(event.clientId);
+        const { message, templateLanguage } = this.compileLocalizedMessage(setting, lang, event.placeholders);
         return this.dispatchMessage({
             recipientPhone: event.recipient.phone || '',
             message,
@@ -457,7 +534,7 @@ class WhatsAppService {
             automationType: whatsapp_types_1.WhatsAppAutomationType.BIRTHDAY,
             clientId: event.clientId,
             templateName: 'birthday_greeting',
-            templateLanguage: 'en',
+            templateLanguage,
             templateVariables: [
                 String(event.placeholders.clientName || 'Valued Guest'),
                 String(event.placeholders.rewardPoints || '500'),
@@ -470,7 +547,8 @@ class WhatsAppService {
     async triggerAnniversary(clientId, year = new Date().getFullYear()) {
         const event = await notification_event_builder_1.notificationEventBuilder.buildAnniversaryEvent(clientId, year);
         const setting = await this.getAutomationByType(whatsapp_types_1.WhatsAppAutomationType.ANNIVERSARY);
-        const message = this.compileTemplate(setting.template, event.placeholders);
+        const lang = await this.getClientLanguage(event.clientId);
+        const { message, templateLanguage } = this.compileLocalizedMessage(setting, lang, event.placeholders);
         return this.dispatchMessage({
             recipientPhone: event.recipient.phone || '',
             message,
@@ -478,7 +556,7 @@ class WhatsAppService {
             automationType: whatsapp_types_1.WhatsAppAutomationType.ANNIVERSARY,
             clientId: event.clientId,
             templateName: 'anniversary_greeting',
-            templateLanguage: 'en',
+            templateLanguage,
             templateVariables: [
                 String(event.placeholders.clientName || 'Valued Guest'),
             ],
@@ -548,7 +626,8 @@ class WhatsAppService {
         for (const item of reminders24h) {
             const existing24h = await database_1.default.whatsAppMessageLog.findUnique({ where: { idempotencyKey: item.idempotencyKey } });
             if (!existing24h && setting24h.isActive) {
-                const msg24h = this.compileTemplate(setting24h.template, item.placeholders);
+                const lang24h = await this.getClientLanguage(item.clientId);
+                const { message: msg24h, templateLanguage: tplLang24h } = this.compileLocalizedMessage(setting24h, lang24h, item.placeholders);
                 const res24h = await this.dispatchMessage({
                     recipientPhone: item.recipient.phone || '',
                     message: msg24h,
@@ -557,7 +636,7 @@ class WhatsAppService {
                     clientId: item.clientId,
                     appointmentId: item.appointmentId,
                     templateName: 'appointment_reminder',
-                    templateLanguage: 'en',
+                    templateLanguage: tplLang24h,
                     templateVariables: [
                         String(item.placeholders.clientName || 'Valued Guest'),
                         String(item.placeholders.appointmentTime || '14:00'),
@@ -577,7 +656,8 @@ class WhatsAppService {
         for (const item of reminders2h) {
             const existing2h = await database_1.default.whatsAppMessageLog.findUnique({ where: { idempotencyKey: item.idempotencyKey } });
             if (!existing2h && setting2h.isActive) {
-                const msg2h = this.compileTemplate(setting2h.template, item.placeholders);
+                const lang2h = await this.getClientLanguage(item.clientId);
+                const { message: msg2h, templateLanguage: tplLang2h } = this.compileLocalizedMessage(setting2h, lang2h, item.placeholders);
                 const res2h = await this.dispatchMessage({
                     recipientPhone: item.recipient.phone || '',
                     message: msg2h,
@@ -586,7 +666,7 @@ class WhatsAppService {
                     clientId: item.clientId,
                     appointmentId: item.appointmentId,
                     templateName: 'appointment_reminder_2h',
-                    templateLanguage: 'en',
+                    templateLanguage: tplLang2h,
                     templateVariables: [
                         String(item.placeholders.clientName || 'Valued Guest'),
                         String(item.placeholders.appointmentTime || '14:00'),
@@ -630,7 +710,8 @@ class WhatsAppService {
         }
         const event = await notification_event_builder_1.notificationEventBuilder.buildAfterServiceEvent(appointmentId);
         const setting = await this.getAutomationByType(whatsapp_types_1.WhatsAppAutomationType.AFTER_SERVICE);
-        const message = this.compileTemplate(setting.template, event.placeholders);
+        const lang = await this.getClientLanguage(event.clientId);
+        const { message, templateLanguage } = this.compileLocalizedMessage(setting, lang, event.placeholders);
         const idempotencyKey = `after-service:${appointmentId}`;
         return this.dispatchMessage({
             recipientPhone: event.recipient.phone || '',
@@ -640,7 +721,7 @@ class WhatsAppService {
             clientId: event.clientId,
             appointmentId: event.appointmentId,
             templateName: 'service_feedback_request',
-            templateLanguage: 'en',
+            templateLanguage,
             templateVariables: [
                 String(event.placeholders.clientName || 'Valued Guest'),
                 String(event.placeholders.service || 'Spa Treatment'),
@@ -656,7 +737,8 @@ class WhatsAppService {
     async triggerPaymentConfirmation(invoiceId) {
         const event = await notification_event_builder_1.notificationEventBuilder.buildPaymentConfirmationEvent(invoiceId);
         const setting = await this.getAutomationByType(whatsapp_types_1.WhatsAppAutomationType.PAYMENT_CONFIRMATION);
-        const message = this.compileTemplate(setting.template, event.placeholders);
+        const lang = await this.getClientLanguage(event.clientId);
+        const { message, templateLanguage } = this.compileLocalizedMessage(setting, lang, event.placeholders);
         const paymentResult = await this.dispatchMessage({
             recipientPhone: event.recipient.phone || '',
             message,
@@ -665,7 +747,7 @@ class WhatsAppService {
             clientId: event.clientId,
             invoiceId: event.invoiceId,
             templateName: 'payment_confirmation_',
-            templateLanguage: 'en',
+            templateLanguage,
             templateVariables: [
                 String(event.placeholders.clientName || 'Valued Guest'),
                 Number(event.placeholders.amount || 0).toLocaleString(),
@@ -747,7 +829,40 @@ class WhatsAppService {
         }
         const frontendBaseUrl = process.env.FRONTEND_URL || 'https://omega-spa-pos.netlify.app';
         const feedbackText = feedbackToken ? `\n\n⭐ Votre avis compte pour nous / Rate your experience:\n${frontendBaseUrl}/feedback?token=${feedbackToken}` : '';
-        const caption = `🧾 *Reçu Officiel OMEGA SPA* — Facture ${invoice.invoiceNumber || invoice.id.slice(0, 8)}\nTotal: ${Number(invoice.total).toLocaleString()} FCFA${feedbackText}\n\nMerci pour votre visite ! 🌿`;
+        const subtotalNum = Number(invoice.subtotal || invoice.total || 0);
+        const totalNum = Number(invoice.total || 0);
+        const loyaltyDiscNum = Number(invoice.loyaltyDiscount || 0);
+        const promoDiscNum = Number(invoice.promoDiscount || 0);
+        const manualDiscNum = Number(invoice.manualDiscountAmount || 0);
+        const manualDiscType = invoice.manualDiscountType || null;
+        const manualDiscVal = Number(invoice.manualDiscountValue || 0);
+        const totalDiscNum = Number(invoice.discount || 0);
+        const discountLines = [];
+        if (loyaltyDiscNum > 0)
+            discountLines.push(`Loyalty Discount: -${loyaltyDiscNum.toLocaleString()} FCFA`);
+        if (promoDiscNum > 0)
+            discountLines.push(`Promo Discount: -${promoDiscNum.toLocaleString()} FCFA`);
+        if (manualDiscNum > 0) {
+            const mLabel = manualDiscType === 'PERCENTAGE' && manualDiscVal > 0
+                ? `Manual Discount (${manualDiscVal}%)`
+                : 'Manual Discount';
+            discountLines.push(`${mLabel}: -${manualDiscNum.toLocaleString()} FCFA`);
+        }
+        if (discountLines.length === 0 && totalDiscNum > 0) {
+            discountLines.push(`Discount: -${totalDiscNum.toLocaleString()} FCFA`);
+        }
+        const breakdownText = discountLines.length > 0
+            ? `\nSubtotal: ${subtotalNum.toLocaleString()} FCFA\n${discountLines.join('\n')}`
+            : '';
+        const clientLang = this.normalizeLanguage(invoice.client?.preferredLanguage);
+        const invNum = invoice.invoiceNumber || invoice.id.slice(0, 8);
+        const captionEn = `🧾 *OMEGA SPA Official Receipt* — Invoice ${invNum}${breakdownText}\nTotal: ${totalNum.toLocaleString()} FCFA${feedbackText}\n\nThank you for your visit! 🌿`;
+        const captionFr = `🧾 *Reçu Officiel OMEGA SPA* — Facture ${invNum}${breakdownText}\nTotal : ${totalNum.toLocaleString()} FCFA${feedbackText}\n\nMerci pour votre visite ! 🌿`;
+        const caption = clientLang === 'EN'
+            ? captionEn
+            : clientLang === 'BOTH'
+                ? `${captionFr}\n\n---\n\n${captionEn}`
+                : captionFr;
         // 2. Dispatch document via Meta API (tries invoice_pdf_receipt template first)
         const result = await whatsapp_adapter_1.whatsappAdapter.sendDocument({
             recipientPhone: phone,
@@ -756,11 +871,11 @@ class WhatsAppService {
             caption,
             template: {
                 name: 'invoice_pdf_receipt',
-                language: 'en',
+                language: clientLang === 'EN' ? 'en' : 'fr',
                 variables: [
                     invoice.client?.name || 'Valued Guest',
                     Number(invoice.total || 0).toLocaleString(),
-                    invoice.invoiceNumber || invoice.id.slice(0, 8),
+                    invNum,
                     invoice.payments?.[0]?.paymentMethod || 'Cash',
                     invoice.client?.loyalty?.balance || 0,
                 ],
@@ -862,7 +977,15 @@ class WhatsAppService {
         const clientName = invoice.client?.name || invoice.clientName || 'Valued Guest';
         const serviceName = invoice.items?.[0]?.name || 'Prestations & Soins';
         const loyaltyBalance = invoice.client?.loyalty?.balance || 0;
-        const feedbackMsg = `Bonjour ${clientName} ! Merci pour votre visite chez OMEGA SPA 🌿\n\n⭐ *Votre avis compte énormément pour nous !*\nDonnez votre note et votre avis en quelques secondes ici :\n${feedbackUrl}\n\nMerci et à très bientôt ! ✨\n— OMEGA SPA Douala`;
+        const lang = this.normalizeLanguage(invoice.client?.preferredLanguage);
+        const setting = await this.getAutomationByType(whatsapp_types_1.WhatsAppAutomationType.AFTER_SERVICE);
+        const { message: feedbackMsg, templateLanguage } = this.compileLocalizedMessage(setting, lang, {
+            clientName,
+            service: serviceName,
+            technician: 'Specialist',
+            loyaltyPoints: loyaltyBalance,
+            feedbackLink: feedbackUrl,
+        });
         return await this.dispatchMessage({
             recipientPhone: phone,
             message: feedbackMsg,
@@ -872,8 +995,7 @@ class WhatsAppService {
             invoiceId: invoice.id,
             appointmentId: invoice.appointmentId || undefined,
             templateName: 'service_feedback_request',
-            templateLanguage: 'en',
-            skipActiveCheck: true,
+            templateLanguage,
             templateVariables: [
                 clientName,
                 serviceName,
@@ -992,7 +1114,8 @@ class WhatsAppService {
             };
         }
         const setting = await this.getAutomationByType(whatsapp_types_1.WhatsAppAutomationType.REBOOKING);
-        const message = this.compileTemplate(setting.template, event.placeholders);
+        const lang = this.normalizeLanguage(client.preferredLanguage);
+        const { message, templateLanguage } = this.compileLocalizedMessage(setting, lang, event.placeholders);
         return this.dispatchMessage({
             recipientPhone: event.recipient.phone || '',
             message,
@@ -1000,7 +1123,7 @@ class WhatsAppService {
             automationType: whatsapp_types_1.WhatsAppAutomationType.REBOOKING,
             clientId: event.clientId,
             templateName: 'rebooking_reminder',
-            templateLanguage: 'en',
+            templateLanguage,
             templateVariables: [
                 String(event.placeholders.clientName || 'Valued Guest'),
                 String(event.placeholders.daysInactive || '30'),
@@ -1099,7 +1222,7 @@ class WhatsAppService {
         }).catch(() => { });
         const event = await notification_event_builder_1.notificationEventBuilder.buildDailyCloseEvent(businessDate, authUser.id, targetRecipientPhone);
         const setting = await this.getAutomationByType(whatsapp_types_1.WhatsAppAutomationType.DAILY_CLOSE_BOSS);
-        const message = this.compileTemplate(setting.template, event.placeholders);
+        const { message, templateLanguage } = this.compileLocalizedMessage(setting, 'EN', event.placeholders);
         // Timestamped idempotency key ensures manual clicks from Manager dashboard always dispatch
         const cleanDigits = targetRecipientPhone.replace(/[^\d]/g, '') || 'boss';
         const idempotencyKey = `daily-close:${businessDate}:${cleanDigits}:${Date.now()}`;
@@ -1110,7 +1233,8 @@ class WhatsAppService {
             idempotencyKey,
             automationType: whatsapp_types_1.WhatsAppAutomationType.DAILY_CLOSE_BOSS,
             templateName: 'daily_close_summary',
-            templateLanguage: 'en',
+            templateLanguage,
+            isStaffMessage: true,
             templateVariables: [
                 String(event.placeholders.todayDate || businessDate),
                 Number(event.placeholders.totalRevenue || 0).toLocaleString(),
@@ -1157,6 +1281,15 @@ class WhatsAppService {
             : 'TBD';
         const appointmentTime = appointment.appointmentTime || '14:00';
         const idempotencyKey = `appt-confirm:${appointmentId}`;
+        const clientLang = this.normalizeLanguage(client.preferredLanguage);
+        const confirmEn = `Hello ${client.name}, your appointment at OMEGA SPA is confirmed for ${appointmentDate} at ${appointmentTime} for ${serviceNames} with ${technicianName}. See you soon!`;
+        const confirmFr = `Bonjour ${client.name}, votre rendez-vous chez OMEGA SPA est confirmé pour le ${appointmentDate} à ${appointmentTime} (${serviceNames}) avec ${technicianName}. À très bientôt !`;
+        const confirmMsg = clientLang === 'EN'
+            ? confirmEn
+            : clientLang === 'BOTH'
+                ? `${confirmFr}\n\n---\n\n${confirmEn}`
+                : confirmFr;
+        const confirmTplLang = clientLang === 'EN' ? 'en' : 'fr';
         const confirmationVariables = [
             client.name || 'Valued Guest',
             appointmentDate,
@@ -1166,13 +1299,13 @@ class WhatsAppService {
         ];
         const dispatchRes = await this.dispatchMessage({
             recipientPhone: phone,
-            message: `Hello ${client.name}, your appointment at OMEGA SPA is confirmed for ${appointmentDate} at ${appointmentTime} for ${serviceNames} with ${technicianName}. See you soon!`,
+            message: confirmMsg,
             idempotencyKey,
             automationType: whatsapp_types_1.WhatsAppAutomationType.APPOINTMENT_REMINDER,
             clientId: client.id,
             appointmentId: appointment.id,
             templateName: 'appointment_booking_confirmation',
-            templateLanguage: 'en',
+            templateLanguage: confirmTplLang,
             templateVariables: confirmationVariables,
         });
         // If the new appointment_booking_confirmation template is still PENDING Meta approval, fallback temporarily
@@ -1180,13 +1313,13 @@ class WhatsAppService {
             logger_1.logger.warn('[WhatsApp] appointment_booking_confirmation is still pending Meta approval. Using appointment_reminder fallback temporarily.');
             return this.dispatchMessage({
                 recipientPhone: phone,
-                message: `Hello ${client.name}, your appointment at OMEGA SPA is confirmed for ${appointmentDate} at ${appointmentTime} for ${serviceNames} with ${technicianName}. See you soon!`,
+                message: confirmMsg,
                 idempotencyKey: `appt-confirm-fb:${appointmentId}`,
                 automationType: whatsapp_types_1.WhatsAppAutomationType.APPOINTMENT_REMINDER,
                 clientId: client.id,
                 appointmentId: appointment.id,
                 templateName: 'appointment_reminder',
-                templateLanguage: 'en',
+                templateLanguage: confirmTplLang,
                 templateVariables: [
                     client.name || 'Valued Guest',
                     appointmentTime,
@@ -1244,6 +1377,7 @@ class WhatsAppService {
             appointmentId: appointment.id,
             templateName: 'staff_appointment_alert',
             templateLanguage: 'en_US',
+            isStaffMessage: true,
             templateVariables: [
                 technicianName,
                 clientName,
@@ -1269,7 +1403,8 @@ class WhatsAppService {
         }
         const clientName = client.name ? client.name.trim() : 'Valued Guest';
         const setting = await this.getAutomationByType(whatsapp_types_1.WhatsAppAutomationType.CLIENT_WELCOME);
-        const message = this.compileTemplate(setting.template, { clientName });
+        const lang = this.normalizeLanguage(client.preferredLanguage);
+        const { message, templateLanguage } = this.compileLocalizedMessage(setting, lang, { clientName });
         const idempotencyKey = `client-welcome:${clientId}`;
         return this.dispatchMessage({
             recipientPhone: phone.trim(),
@@ -1278,7 +1413,7 @@ class WhatsAppService {
             automationType: whatsapp_types_1.WhatsAppAutomationType.CLIENT_WELCOME,
             clientId: client.id,
             templateName: 'client_welcome',
-            templateLanguage: 'en',
+            templateLanguage,
             templateVariables: [clientName],
         });
     }
@@ -1289,14 +1424,15 @@ class WhatsAppService {
         const client = await database_1.default.client.findUnique({ where: { id: clientId } });
         if (!client)
             return { alreadySent: false, log: null, error: 'Client not found' };
+        if (client.isActive === false)
+            return { alreadySent: false, log: null, error: 'Client is inactive' };
         const phone = client.phone || client.whatsapp;
         if (!phone || !phone.trim())
             return { alreadySent: false, log: null, error: 'Client has no phone number' };
         const clientName = client.name ? client.name.trim() : 'Valued Guest';
-        const lang = (client.preferredLanguage || 'FR').toUpperCase();
+        const lang = this.normalizeLanguage(client.preferredLanguage);
         const setting = await this.getAutomationByType(whatsapp_types_1.WhatsAppAutomationType.REGULAR_WIN_BACK);
-        const rawTemplate = (lang === 'FR' ? setting.templateFr : (lang === 'EN' ? setting.templateEn : (setting.templateFr || setting.template))) || setting.template;
-        const message = this.compileTemplate(rawTemplate, { clientName });
+        const { message, templateLanguage } = this.compileLocalizedMessage(setting, lang, { clientName });
         const idempotencyKey = `win-back:${clientId}:${new Date().toISOString().slice(0, 7)}`;
         return this.dispatchMessage({
             recipientPhone: phone.trim(),
@@ -1305,7 +1441,7 @@ class WhatsAppService {
             automationType: whatsapp_types_1.WhatsAppAutomationType.REGULAR_WIN_BACK,
             clientId: client.id,
             templateName: 'regular_win_back',
-            templateLanguage: lang === 'EN' ? 'en' : 'fr',
+            templateLanguage,
             templateVariables: [clientName],
         });
     }
@@ -1316,14 +1452,15 @@ class WhatsAppService {
         const client = await database_1.default.client.findUnique({ where: { id: clientId } });
         if (!client)
             return { alreadySent: false, log: null, error: 'Client not found' };
+        if (client.isActive === false)
+            return { alreadySent: false, log: null, error: 'Client is inactive' };
         const phone = client.phone || client.whatsapp;
         if (!phone || !phone.trim())
             return { alreadySent: false, log: null, error: 'Client has no phone number' };
         const clientName = client.name ? client.name.trim() : 'VIP Guest';
-        const lang = (client.preferredLanguage || 'FR').toUpperCase();
+        const lang = this.normalizeLanguage(client.preferredLanguage);
         const setting = await this.getAutomationByType(whatsapp_types_1.WhatsAppAutomationType.VIP_EXCLUSIVE_OFFER);
-        const rawTemplate = (lang === 'FR' ? setting.templateFr : (lang === 'EN' ? setting.templateEn : (setting.templateFr || setting.template))) || setting.template;
-        const message = this.compileTemplate(rawTemplate, { clientName });
+        const { message, templateLanguage } = this.compileLocalizedMessage(setting, lang, { clientName });
         const idempotencyKey = `vip-welcome:${clientId}`;
         return this.dispatchMessage({
             recipientPhone: phone.trim(),
@@ -1332,9 +1469,140 @@ class WhatsAppService {
             automationType: whatsapp_types_1.WhatsAppAutomationType.VIP_EXCLUSIVE_OFFER,
             clientId: client.id,
             templateName: 'vip_exclusive_offer',
-            templateLanguage: lang === 'EN' ? 'en' : 'fr',
+            templateLanguage,
             templateVariables: [clientName],
         });
+    }
+    /**
+     * Post-first-visit welcome sent when a PROSPECT becomes a NEW client
+     */
+    async triggerNewClientWelcome(clientId) {
+        const client = await database_1.default.client.findUnique({ where: { id: clientId } });
+        if (!client)
+            return { alreadySent: false, log: null, error: 'Client not found' };
+        if (client.isActive === false)
+            return { alreadySent: false, log: null, error: 'Client is inactive' };
+        const phone = client.phone || client.whatsapp;
+        if (!phone || !phone.trim())
+            return { alreadySent: false, log: null, error: 'Client has no phone number' };
+        const clientName = client.name ? client.name.trim() : 'Valued Guest';
+        const lang = this.normalizeLanguage(client.preferredLanguage);
+        const setting = await this.getAutomationByType(whatsapp_types_1.WhatsAppAutomationType.NEW_CLIENT_WELCOME);
+        const { message, templateLanguage } = this.compileLocalizedMessage(setting, lang, { clientName });
+        const idempotencyKey = `new-client-welcome:${clientId}`;
+        return this.dispatchMessage({
+            recipientPhone: phone.trim(),
+            message,
+            idempotencyKey,
+            automationType: whatsapp_types_1.WhatsAppAutomationType.NEW_CLIENT_WELCOME,
+            clientId: client.id,
+            templateName: 'new_client_welcome',
+            templateLanguage,
+            templateVariables: [clientName],
+        });
+    }
+    /**
+     * Second-visit encouragement offer sent to NEW clients after waiting threshold (default 7 days)
+     */
+    async triggerNewClientSecondOffer(clientId) {
+        const client = await database_1.default.client.findUnique({ where: { id: clientId } });
+        if (!client)
+            return { alreadySent: false, log: null, error: 'Client not found' };
+        if (client.isActive === false)
+            return { alreadySent: false, log: null, error: 'Client is inactive' };
+        const phone = client.phone || client.whatsapp;
+        if (!phone || !phone.trim())
+            return { alreadySent: false, log: null, error: 'Client has no phone number' };
+        const clientName = client.name ? client.name.trim() : 'Valued Guest';
+        const lang = this.normalizeLanguage(client.preferredLanguage);
+        const setting = await this.getAutomationByType(whatsapp_types_1.WhatsAppAutomationType.NEW_CLIENT_SECOND_OFFER);
+        const { message, templateLanguage } = this.compileLocalizedMessage(setting, lang, { clientName });
+        const idempotencyKey = `new-client-second-offer:${clientId}`;
+        return this.dispatchMessage({
+            recipientPhone: phone.trim(),
+            message,
+            idempotencyKey,
+            automationType: whatsapp_types_1.WhatsAppAutomationType.NEW_CLIENT_SECOND_OFFER,
+            clientId: client.id,
+            templateName: 'new_client_second_offer',
+            templateLanguage,
+            templateVariables: [clientName],
+        });
+    }
+    /**
+     * Batch processor for NEW_CLIENT_SECOND_OFFER:
+     * Sends once per eligible NEW client whose first visit occurred >= timing days ago (default 7d)
+     * and within the 30-day NEW window, provided they have not booked a follow-up appointment.
+     */
+    async processNewClientSecondOffers(targetClientId) {
+        await this.ensureSeededAutomations();
+        const setting = await this.getAutomationByType(whatsapp_types_1.WhatsAppAutomationType.NEW_CLIENT_SECOND_OFFER);
+        if (!setting.isActive) {
+            return { processedCount: 0, sentCount: 0, skippedCount: 0, reason: 'NEW_CLIENT_SECOND_OFFER is disabled' };
+        }
+        const parsedDays = parseInt(String(setting.timing || '7d').replace(/[^\d]/g, ''), 10);
+        const delayDays = Number.isFinite(parsedDays) && parsedDays > 0 ? parsedDays : 7;
+        const now = Date.now();
+        const minAgeMs = delayDays * 24 * 60 * 60 * 1000;
+        const maxAgeMs = 30 * 24 * 60 * 60 * 1000;
+        const candidates = await database_1.default.client.findMany({
+            where: {
+                ...(targetClientId ? { id: targetClientId } : {}),
+                isActive: true,
+                clientType: 'NEW',
+                paidVisitsCount: 1,
+                OR: [{ phone: { not: '' } }, { whatsapp: { not: '' } }],
+            },
+            include: {
+                appointments: {
+                    where: { status: { in: [client_1.AppointmentStatus.SCHEDULED, client_1.AppointmentStatus.IN_PROGRESS, client_1.AppointmentStatus.LATE] } },
+                    select: { id: true },
+                },
+                invoices: {
+                    where: { status: 'PAID' },
+                    orderBy: { createdAt: 'asc' },
+                    take: 1,
+                    select: { createdAt: true },
+                },
+            },
+        });
+        let sentCount = 0;
+        let skippedCount = 0;
+        for (const c of candidates) {
+            if ((c.appointments || []).length > 0) {
+                skippedCount++;
+                continue;
+            }
+            const firstVisitRef = c.invoices?.[0]?.createdAt || c.lastVisitAt;
+            if (!firstVisitRef) {
+                skippedCount++;
+                continue;
+            }
+            const ageMs = now - new Date(firstVisitRef).getTime();
+            if (ageMs < minAgeMs || ageMs > maxAgeMs) {
+                skippedCount++;
+                continue;
+            }
+            const existing = await database_1.default.whatsAppMessageLog.findUnique({
+                where: { idempotencyKey: `new-client-second-offer:${c.id}` },
+            });
+            if (existing) {
+                skippedCount++;
+                continue;
+            }
+            const res = await this.triggerNewClientSecondOffer(c.id);
+            if (res.log && res.log.status !== 'SKIPPED' && !res.alreadySent) {
+                sentCount++;
+            }
+            else {
+                skippedCount++;
+            }
+        }
+        return {
+            processedCount: candidates.length,
+            sentCount,
+            skippedCount,
+        };
     }
     /**
      * 10. Custom / Direct templated dispatch
@@ -1515,17 +1783,67 @@ class WhatsAppService {
         let templateLanguage = 'en';
         let templateVariables = undefined;
         const clientName = log.client?.name?.trim() || 'Valued Guest';
+        const isStaffAlert = String(log.idempotencyKey || '').startsWith('staff-appt-alert:');
+        const resolvedClientLang = this.normalizeLanguage(log.client?.preferredLanguage);
+        const clientTemplateLang = resolvedClientLang === 'EN' ? 'en' : 'fr';
         switch (log.automationType) {
             case whatsapp_types_1.WhatsAppAutomationType.CLIENT_WELCOME: {
                 templateName = 'client_welcome';
-                templateLanguage = 'en';
+                templateLanguage = clientTemplateLang;
                 templateVariables = [clientName];
                 break;
             }
-            case whatsapp_types_1.WhatsAppAutomationType.APPOINTMENT_REMINDER:
+            case whatsapp_types_1.WhatsAppAutomationType.NEW_CLIENT_WELCOME: {
+                templateName = 'new_client_welcome';
+                templateLanguage = clientTemplateLang;
+                templateVariables = [clientName];
+                break;
+            }
+            case whatsapp_types_1.WhatsAppAutomationType.NEW_CLIENT_SECOND_OFFER: {
+                templateName = 'new_client_second_offer';
+                templateLanguage = clientTemplateLang;
+                templateVariables = [clientName];
+                break;
+            }
+            case whatsapp_types_1.WhatsAppAutomationType.REGULAR_WIN_BACK: {
+                templateName = 'regular_win_back';
+                templateLanguage = clientTemplateLang;
+                templateVariables = [clientName];
+                break;
+            }
+            case whatsapp_types_1.WhatsAppAutomationType.VIP_EXCLUSIVE_OFFER: {
+                templateName = 'vip_exclusive_offer';
+                templateLanguage = clientTemplateLang;
+                templateVariables = [clientName];
+                break;
+            }
+            case whatsapp_types_1.WhatsAppAutomationType.APPOINTMENT_REMINDER: {
+                if (isStaffAlert) {
+                    templateName = 'staff_appointment_alert';
+                    templateLanguage = 'en_US';
+                    const staffName = log.appointment?.mainTechnician?.staffProfile?.name || 'Specialist';
+                    const dateStr = log.appointment?.appointmentDate
+                        ? new Date(log.appointment.appointmentDate).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+                        : 'Today';
+                    const timeStr = log.appointment?.appointmentTime || 'TBD';
+                    const serviceName = log.appointment?.serviceSummary || 'Spa Service';
+                    templateVariables = [staffName, clientName, serviceName, dateStr, timeStr];
+                    break;
+                }
+                templateName = 'appointment_booking_confirmation';
+                templateLanguage = clientTemplateLang;
+                const dateStr = log.appointment?.appointmentDate
+                    ? new Date(log.appointment.appointmentDate).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+                    : 'TBD';
+                const timeStr = log.appointment?.appointmentTime || '14:00';
+                const serviceName = log.appointment?.serviceSummary || 'Spa Service';
+                const techName = log.appointment?.mainTechnician?.staffProfile?.name || 'Specialist';
+                templateVariables = [clientName, dateStr, timeStr, serviceName, techName];
+                break;
+            }
             case whatsapp_types_1.WhatsAppAutomationType.APPOINTMENT_24H: {
                 templateName = 'appointment_reminder';
-                templateLanguage = 'en';
+                templateLanguage = clientTemplateLang;
                 const dateStr = log.appointment?.appointmentDate
                     ? new Date(log.appointment.appointmentDate).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
                     : 'upcoming';
@@ -1537,7 +1855,7 @@ class WhatsAppService {
             }
             case whatsapp_types_1.WhatsAppAutomationType.APPOINTMENT_2H: {
                 templateName = 'appointment_reminder_2h';
-                templateLanguage = 'en';
+                templateLanguage = clientTemplateLang;
                 const timeStr = log.appointment?.appointmentTime || '10:00';
                 const serviceName = log.appointment?.serviceSummary || 'Spa Service';
                 const techName = log.appointment?.mainTechnician?.staffProfile?.name || 'our specialist';
@@ -1546,7 +1864,7 @@ class WhatsAppService {
             }
             case whatsapp_types_1.WhatsAppAutomationType.PAYMENT_CONFIRMATION: {
                 templateName = 'payment_confirmation_';
-                templateLanguage = 'en';
+                templateLanguage = clientTemplateLang;
                 const total = log.invoice ? Number(log.invoice.total).toLocaleString('fr-FR') : '0';
                 const invoiceNum = log.invoice?.invoiceNumber || 'INV-0000';
                 const paymentMethod = (log.invoice?.paymentMethod || 'CASH').replace('_', ' ');
@@ -1555,8 +1873,9 @@ class WhatsAppService {
                 break;
             }
             case whatsapp_types_1.WhatsAppAutomationType.AFTER_SERVICE: {
-                templateName = 'service_thank_you';
-                templateLanguage = 'en';
+                const isFeedback = String(log.idempotencyKey || '').startsWith('invoice-feedback:') || String(log.idempotencyKey || '').startsWith('after-service:');
+                templateName = isFeedback ? 'service_feedback_request' : 'service_thank_you';
+                templateLanguage = clientTemplateLang;
                 const serviceName = log.appointment?.serviceSummary || 'Spa Treatment';
                 const techName = log.appointment?.mainTechnician?.staffProfile?.name || 'your technician';
                 const points = log.client?.loyaltyPoints || 0;
@@ -1565,25 +1884,33 @@ class WhatsAppService {
             }
             case whatsapp_types_1.WhatsAppAutomationType.BIRTHDAY: {
                 templateName = 'birthday_greeting';
-                templateLanguage = 'en';
+                templateLanguage = clientTemplateLang;
                 templateVariables = [clientName, 50];
                 break;
             }
             case whatsapp_types_1.WhatsAppAutomationType.ANNIVERSARY: {
                 templateName = 'anniversary_greeting';
-                templateLanguage = 'en';
+                templateLanguage = clientTemplateLang;
                 templateVariables = [clientName];
                 break;
             }
             case whatsapp_types_1.WhatsAppAutomationType.REBOOKING: {
                 templateName = 'rebooking_reminder';
-                templateLanguage = 'en';
+                templateLanguage = clientTemplateLang;
                 templateVariables = [clientName, 30, 15];
                 break;
             }
             case whatsapp_types_1.WhatsAppAutomationType.DAILY_CLOSE_BOSS: {
                 templateName = 'daily_close_summary';
                 templateLanguage = 'en';
+                break;
+            }
+            default: {
+                if (String(log.idempotencyKey || '').startsWith('holiday:')) {
+                    templateName = 'holiday_greeting';
+                    templateLanguage = clientTemplateLang;
+                    templateVariables = [clientName, 'OMEGA SPA'];
+                }
                 break;
             }
         }

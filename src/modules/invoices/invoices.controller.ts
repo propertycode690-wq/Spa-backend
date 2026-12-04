@@ -5,6 +5,10 @@ import {
   addInvoiceItemSchema,
   updateInvoiceSchema,
   invoiceQuerySchema,
+  cancelInvoiceSchema,
+  createRefundSchema,
+  updateRefundStatusSchema,
+  refundQuerySchema,
 } from './invoices.validation';
 import { HTTP_STATUS } from '../../config/constants';
 import { AuthContextUser, CreateInvoiceInput } from './invoices.types';
@@ -101,6 +105,89 @@ export class InvoicesController {
         success: true,
         message: 'Invoice updated successfully',
         data: invoice,
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async cancelInvoice(req: Request, res: Response, next: NextFunction) {
+    try {
+      const id = getParamId(req, 'id');
+      const validated = cancelInvoiceSchema.parse(req.body);
+      const authUser = (req as any).user as AuthContextUser;
+      const invoice = await invoicesService.cancelInvoice(id, validated, authUser);
+
+      res.status(HTTP_STATUS.OK).json({
+        success: true,
+        message: 'Invoice cancelled successfully',
+        data: invoice,
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async createRefund(req: Request, res: Response, next: NextFunction) {
+    try {
+      const id = getParamId(req, 'id');
+      const validated = createRefundSchema.parse(req.body);
+      const authUser = (req as any).user as AuthContextUser;
+      const result = await invoicesService.createRefund(id, validated, authUser);
+
+      res.status(HTTP_STATUS.CREATED).json({
+        success: true,
+        message:
+          result.refund.status === 'COMPLETED'
+            ? 'Customer refund recorded successfully'
+            : result.refund.status === 'PENDING'
+            ? 'Pending refund request created'
+            : 'Failed refund attempt logged without modifying invoice payment status',
+        data: result,
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async updateRefundStatus(req: Request, res: Response, next: NextFunction) {
+    try {
+      const id = getParamId(req, 'id');
+      const refundId = getParamId(req, 'refundId');
+      const validated = updateRefundStatusSchema.parse(req.body);
+      const authUser = (req as any).user as AuthContextUser;
+      const result = await invoicesService.updateRefundStatus(id, refundId, validated, authUser);
+
+      res.status(HTTP_STATUS.OK).json({
+        success: true,
+        message: `Refund status updated to ${validated.status}`,
+        data: result,
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async getInvoiceRefunds(req: Request, res: Response, next: NextFunction) {
+    try {
+      const id = getParamId(req, 'id');
+      const result = await invoicesService.getInvoiceRefunds(id);
+      res.status(HTTP_STATUS.OK).json({
+        success: true,
+        data: result,
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async getAllRefunds(req: Request, res: Response, next: NextFunction) {
+    try {
+      const query = refundQuerySchema.parse(req.query);
+      const result = await invoicesService.getAllRefunds(query);
+      res.status(HTTP_STATUS.OK).json({
+        success: true,
+        data: result,
       });
     } catch (error) {
       next(error);

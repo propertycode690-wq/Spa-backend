@@ -9,6 +9,7 @@ const database_1 = __importDefault(require("../../config/database"));
 const errorHandler_1 = require("../../middleware/errorHandler");
 const constants_1 = require("../../config/constants");
 const whatsapp_service_1 = require("../whatsapp/whatsapp.service");
+const clientClassification_service_1 = require("../clients/clientClassification.service");
 const logger_1 = require("../../utils/logger");
 // Helper: convert "HH:MM" to total minutes from midnight
 function timeToMinutes(timeStr) {
@@ -479,6 +480,9 @@ class AppointmentsService {
                 },
             });
         });
+        if (newStatus === client_1.AppointmentStatus.COMPLETED && appointment.clientId) {
+            clientClassification_service_1.clientClassificationService.triggerAsyncClassification(appointment.clientId, 'appointments.changeAppointmentStatus');
+        }
         return this.getAppointmentById(id, authUser);
     }
     async cancelAppointment(id, authUser) {

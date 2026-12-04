@@ -5,6 +5,8 @@ const zod_1 = require("zod");
 const whatsapp_types_1 = require("./whatsapp.types");
 exports.updateAutomationSchema = zod_1.z.object({
     template: zod_1.z.string().min(1, 'Template cannot be empty').optional(),
+    templateEn: zod_1.z.string().min(1, 'English template cannot be empty').optional(),
+    templateFr: zod_1.z.string().min(1, 'French template cannot be empty').optional(),
     isActive: zod_1.z.boolean().optional(),
     enabled: zod_1.z.boolean().optional(),
     timing: zod_1.z.string().nullable().optional(),

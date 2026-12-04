@@ -5,7 +5,7 @@ const zod_1 = require("zod");
 const client_1 = require("@prisma/client");
 exports.recordPaymentSchema = zod_1.z.object({
     invoiceId: zod_1.z.string({ required_error: 'invoiceId is required' }).uuid('Invalid invoiceId UUID'),
-    amount: zod_1.z.number({ required_error: 'amount is required' }).positive('Payment amount must be greater than zero'),
+    amount: zod_1.z.number({ required_error: 'amount is required' }).nonnegative('Payment amount cannot be negative'),
     paymentMethod: zod_1.z.nativeEnum(client_1.PaymentMethod, {
         required_error: 'paymentMethod must be one of: CASH, MTN_MOMO, ORANGE_MONEY',
     }),

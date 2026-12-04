@@ -25,61 +25,91 @@ import {
   StockActivityType,
   LoyaltyTransactionType,
   PaymentMethod,
+  PaymentStatus,
+  RefundStatus,
   InvoiceStatus,
   InvoiceItemType,
 } from '@prisma/client';
 
 export class ReportsService {
   /**
-   * Helper to resolve and parse date range from query parameters.
+   * Helper to parse a YYYY-MM-DD calendar date in Africa/Douala (UTC+1, no DST).
+   */
+  private parseDoualaDateBounds(dateStr: string): { start: Date; end: Date } | null {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr || '').trim());
+    if (!match) return null;
+    const y = Number(match[1]);
+    const m = Number(match[2]);
+    const d = Number(match[3]);
+    // 00:00:00 WAT (UTC+1) = previous day 23:00:00Z; 23:59:59.999 WAT = same day 22:59:59.999Z
+    const start = new Date(Date.UTC(y, m - 1, d, 0, 0, 0, 0) - 60 * 60 * 1000);
+    const end = new Date(Date.UTC(y, m - 1, d, 23, 59, 59, 999) - 60 * 60 * 1000);
+    if (isNaN(start.getTime()) || isNaN(end.getTime())) return null;
+    return { start, end };
+  }
+
+  /**
+   * Helper to resolve and parse date range from query parameters (Africa/Douala WAT).
    */
   parseDateRange(query: DateRangeQuery): ParsedDateRange {
     const now = new Date();
+    const doualaTodayStr = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Africa/Douala',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(now);
+    const todayBounds = this.parseDoualaDateBounds(doualaTodayStr)!;
     const period: ReportPeriod = query.period || 'monthly';
 
     let startDate: Date;
     let endDate: Date;
 
     if (period === 'today') {
-      startDate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-      endDate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+      startDate = todayBounds.start;
+      endDate = todayBounds.end;
     } else if (period === 'weekly' || period === '7d') {
-      startDate = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-      startDate.setHours(0, 0, 0, 0);
-      endDate = new Date(now);
-      endDate.setHours(23, 59, 59, 999);
+      startDate = new Date(todayBounds.start.getTime() - 7 * 24 * 60 * 60 * 1000);
+      endDate = todayBounds.end;
     } else if (period === 'monthly' || period === '30d') {
-      startDate = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-      startDate.setHours(0, 0, 0, 0);
-      endDate = new Date(now);
-      endDate.setHours(23, 59, 59, 999);
+      startDate = new Date(todayBounds.start.getTime() - 30 * 24 * 60 * 60 * 1000);
+      endDate = todayBounds.end;
     } else if (period === 'custom') {
       if (!query.startDate) {
         throw new AppError('startDate is required for custom date range', HTTP_STATUS.BAD_REQUEST);
       }
-      startDate = new Date(query.startDate);
-      if (isNaN(startDate.getTime())) {
-        throw new AppError('Invalid startDate format', HTTP_STATUS.BAD_REQUEST);
+      const startBounds = this.parseDoualaDateBounds(query.startDate);
+      if (startBounds) {
+        startDate = startBounds.start;
+      } else {
+        startDate = new Date(query.startDate);
+        if (isNaN(startDate.getTime())) {
+          throw new AppError('Invalid startDate format', HTTP_STATUS.BAD_REQUEST);
+        }
+        startDate.setHours(0, 0, 0, 0);
       }
-      startDate.setHours(0, 0, 0, 0);
 
       if (query.endDate) {
-        endDate = new Date(query.endDate);
-        if (isNaN(endDate.getTime())) {
-          throw new AppError('Invalid endDate format', HTTP_STATUS.BAD_REQUEST);
+        const endBounds = this.parseDoualaDateBounds(query.endDate);
+        if (endBounds) {
+          endDate = endBounds.end;
+        } else {
+          endDate = new Date(query.endDate);
+          if (isNaN(endDate.getTime())) {
+            throw new AppError('Invalid endDate format', HTTP_STATUS.BAD_REQUEST);
+          }
+          endDate.setHours(23, 59, 59, 999);
         }
-        endDate.setHours(23, 59, 59, 999);
       } else {
-        endDate = new Date(now);
-        endDate.setHours(23, 59, 59, 999);
+        endDate = todayBounds.end;
       }
 
       if (startDate > endDate) {
         throw new AppError('startDate cannot be after endDate', HTTP_STATUS.BAD_REQUEST);
       }
     } else {
-      startDate = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-      endDate = new Date(now);
+      startDate = new Date(todayBounds.start.getTime() - 30 * 24 * 60 * 60 * 1000);
+      endDate = todayBounds.end;
     }
 
     return { startDate, endDate, period };
@@ -91,10 +121,42 @@ export class ReportsService {
   async getDashboardSummary(query: DateRangeQuery, authUser: AuthContextUser): Promise<DashboardSummaryResponse> {
     const { startDate, endDate, period } = this.parseDateRange(query);
 
-    // Total revenue from Payment table in date range
+    // Gross revenue from valid Payment rows in date range (excludes FAILED payments and CANCELLED invoices)
     const paymentAgg = await prisma.payment.aggregate({
       where: {
         paidAt: {
+          gte: startDate,
+          lte: endDate,
+        },
+        status: { not: PaymentStatus.FAILED },
+        invoice: {
+          status: { not: InvoiceStatus.CANCELLED },
+        },
+      },
+      _sum: {
+        amount: true,
+      },
+    });
+    let grossRevenue = Number(paymentAgg._sum.amount || 0);
+
+    // Also include any invoices marked PAID / PARTIALLY_REFUNDED in date range without a separate payment row
+    const orphanedPaidInvoices = await prisma.invoice.findMany({
+      where: {
+        date: { gte: startDate, lte: endDate },
+        status: { in: [InvoiceStatus.PAID, InvoiceStatus.PARTIALLY_REFUNDED] },
+        payments: { none: {} },
+      },
+      select: { total: true },
+    });
+    for (const inv of orphanedPaidInvoices) {
+      grossRevenue += Number(inv.total || 0);
+    }
+
+    // Deduct completed customer refunds processed in date range
+    const refundAgg = await prisma.invoiceRefund.aggregate({
+      where: {
+        status: RefundStatus.COMPLETED,
+        refundedAt: {
           gte: startDate,
           lte: endDate,
         },
@@ -103,20 +165,8 @@ export class ReportsService {
         amount: true,
       },
     });
-    let totalRevenue = Number(paymentAgg._sum.amount || 0);
-
-    // Also include any invoices marked PAID in date range without a separate payment row
-    const orphanedPaidInvoices = await prisma.invoice.findMany({
-      where: {
-        date: { gte: startDate, lte: endDate },
-        status: InvoiceStatus.PAID,
-        payments: { none: {} },
-      },
-      select: { total: true },
-    });
-    for (const inv of orphanedPaidInvoices) {
-      totalRevenue += Number(inv.total || 0);
-    }
+    const totalRefunded = Number(refundAgg._sum.amount || 0);
+    const totalRevenue = Math.max(0, Number((grossRevenue - totalRefunded).toFixed(2)));
 
     // Total appointments in date range
     const totalAppointments = await prisma.appointment.count({
@@ -128,8 +178,8 @@ export class ReportsService {
       },
     });
 
-    // Completed services in date range (both appointment services AND walk-in invoice services)
-    const appointmentServicesCount = await prisma.appointmentService.count({
+    // Completed services in date range (exclude CANCELLED/REFUNDED invoices)
+    const completedApptServices = await prisma.appointmentService.findMany({
       where: {
         status: AppointmentServiceStatus.COMPLETED,
         completedAt: {
@@ -137,7 +187,28 @@ export class ReportsService {
           lte: endDate,
         },
       },
+      select: {
+        appointment: {
+          select: {
+            status: true,
+            invoice: { select: { status: true, cancelledAt: true } },
+          },
+        },
+        invoiceItem: {
+          select: {
+            invoice: { select: { status: true, cancelledAt: true } },
+          },
+        },
+      },
     });
+    const appointmentServicesCount = completedApptServices.filter((svc) => {
+      if (svc.appointment?.status === AppointmentStatus.CANCELLED) return false;
+      const linkedInv = svc.invoiceItem?.invoice || svc.appointment?.invoice;
+      if (linkedInv && (linkedInv.status === InvoiceStatus.CANCELLED || linkedInv.status === InvoiceStatus.REFUNDED || linkedInv.cancelledAt)) {
+        return false;
+      }
+      return true;
+    }).length;
 
     const walkInInvoiceServicesCount = await prisma.invoiceItem.count({
       where: {
@@ -145,7 +216,8 @@ export class ReportsService {
         appointmentServiceId: null,
         invoice: {
           date: { gte: startDate, lte: endDate },
-          status: InvoiceStatus.PAID,
+          status: { in: [InvoiceStatus.PAID, InvoiceStatus.PARTIALLY_REFUNDED] },
+          cancelledAt: null,
         },
       },
     });
@@ -174,11 +246,15 @@ export class ReportsService {
       pendingAmount += remaining;
     }
 
-    // Commissions (Sensitive: only included for MANAGER)
+    // Commissions (Sensitive: only included for MANAGER; exclude cancelled/refunded invoices)
     let totalCommissions: number | undefined = undefined;
     if (authUser.role === 'MANAGER') {
       const commsAgg = await prisma.technicianCommission.aggregate({
         where: {
+          invoice: {
+            status: { in: [InvoiceStatus.PAID, InvoiceStatus.PARTIALLY_REFUNDED] },
+            cancelledAt: null,
+          },
           createdAt: {
             gte: startDate,
             lte: endDate,
@@ -199,6 +275,8 @@ export class ReportsService {
       },
       cards: {
         totalRevenue,
+        grossRevenue,
+        totalRefunded,
         totalAppointments,
         completedServices,
         activeClients,
@@ -217,18 +295,22 @@ export class ReportsService {
   async getRevenueReport(query: DateRangeQuery): Promise<RevenueReportResponse> {
     const { startDate, endDate, period } = this.parseDateRange(query);
 
-    // Aggregate payments in range
+    // Aggregate valid payments in range (exclude FAILED payments & CANCELLED invoices)
     const payments = await prisma.payment.findMany({
       where: {
         paidAt: {
           gte: startDate,
           lte: endDate,
         },
+        status: { not: PaymentStatus.FAILED },
+        invoice: {
+          status: { not: InvoiceStatus.CANCELLED },
+        },
       },
       orderBy: { paidAt: 'asc' },
     });
 
-    let totalRevenue = 0;
+    let grossRevenue = 0;
     const methodCounts: Record<PaymentMethod, { count: number; amount: number }> = {
       CASH: { count: 0, amount: 0 },
       MTN_MOMO: { count: 0, amount: 0 },
@@ -239,7 +321,7 @@ export class ReportsService {
 
     for (const p of payments) {
       const amt = Number(p.amount);
-      totalRevenue += amt;
+      grossRevenue += amt;
 
       if (methodCounts[p.paymentMethod]) {
         methodCounts[p.paymentMethod].count += 1;
@@ -257,14 +339,14 @@ export class ReportsService {
     const orphanedPaidInvoices = await prisma.invoice.findMany({
       where: {
         date: { gte: startDate, lte: endDate },
-        status: InvoiceStatus.PAID,
+        status: { in: [InvoiceStatus.PAID, InvoiceStatus.PARTIALLY_REFUNDED] },
         payments: { none: {} },
       },
       select: { total: true, date: true },
     });
     for (const inv of orphanedPaidInvoices) {
       const amt = Number(inv.total || 0);
-      totalRevenue += amt;
+      grossRevenue += amt;
       methodCounts.CASH.count += 1;
       methodCounts.CASH.amount += amt;
       const dateKey = inv.date.toISOString().split('T')[0];
@@ -274,16 +356,43 @@ export class ReportsService {
       timelineMap.set(dateKey, existing);
     }
 
+    // Deduct completed customer refunds in date range
+    const completedRefunds = await prisma.invoiceRefund.findMany({
+      where: {
+        status: RefundStatus.COMPLETED,
+        refundedAt: {
+          gte: startDate,
+          lte: endDate,
+        },
+      },
+      orderBy: { refundedAt: 'asc' },
+    });
+
+    let totalRefunded = 0;
+    for (const r of completedRefunds) {
+      const amt = Number(r.amount || 0);
+      totalRefunded += amt;
+      if (methodCounts[r.refundMethod]) {
+        methodCounts[r.refundMethod].amount = Math.max(0, methodCounts[r.refundMethod].amount - amt);
+      }
+      const dateKey = (r.refundedAt || r.createdAt).toISOString().split('T')[0];
+      const existing = timelineMap.get(dateKey) || { amount: 0, count: 0 };
+      existing.amount = Math.max(0, existing.amount - amt);
+      timelineMap.set(dateKey, existing);
+    }
+
+    const totalRevenue = Math.max(0, Number((grossRevenue - totalRefunded).toFixed(2)));
+
     const paymentMethodBreakdown = Object.entries(methodCounts).map(([method, data]) => ({
       method: method as PaymentMethod,
       count: data.count,
-      amount: data.amount,
+      amount: Number(data.amount.toFixed(2)),
       percentage: totalRevenue > 0 ? Number(((data.amount / totalRevenue) * 100).toFixed(2)) : 0,
     }));
 
     const timeline = Array.from(timelineMap.entries()).map(([date, data]) => ({
       date,
-      amount: data.amount,
+      amount: Number(data.amount.toFixed(2)),
       transactionCount: data.count,
     }));
 
@@ -294,6 +403,9 @@ export class ReportsService {
         endDate: endDate.toISOString(),
       },
       totalRevenue,
+      grossRevenue: Number(grossRevenue.toFixed(2)),
+      totalRefunded: Number(totalRefunded.toFixed(2)),
+      refundCount: completedRefunds.length,
       totalTransactions: payments.length,
       paymentMethodBreakdown,
       timeline,
@@ -441,12 +553,12 @@ export class ReportsService {
       orderBy: { name: 'asc' },
     });
 
-    // 2. Fetch completed invoice items in date range
+    // 2. Fetch completed invoice items in date range (exclude CANCELLED and fully REFUNDED invoices)
     const invoiceItems = await prisma.invoiceItem.findMany({
       where: {
         itemType: InvoiceItemType.SERVICE,
         invoice: {
-          status: { in: [InvoiceStatus.PAID, InvoiceStatus.PENDING_PAYMENT] },
+          status: { in: [InvoiceStatus.PAID, InvoiceStatus.PARTIALLY_REFUNDED, InvoiceStatus.PENDING_PAYMENT] },
           createdAt: { gte: startDate, lte: endDate },
         },
       },
@@ -464,12 +576,15 @@ export class ReportsService {
       },
     });
 
-    // 3. Fetch completed appointment services not linked to invoice items
+    // Exclude unlinked completed appointments that belong to cancelled appointments
     const completedAppointments = await prisma.appointmentService.findMany({
       where: {
         status: AppointmentServiceStatus.COMPLETED,
         completedAt: { gte: startDate, lte: endDate },
         invoiceItem: null,
+        appointment: {
+          status: { not: AppointmentStatus.CANCELLED },
+        },
       },
       select: {
         id: true,
@@ -481,6 +596,9 @@ export class ReportsService {
         appointment: {
           select: {
             clientId: true,
+            invoice: {
+              select: { status: true, cancelledAt: true },
+            },
           },
         },
       },
@@ -553,8 +671,12 @@ export class ReportsService {
       recordSale(item.serviceId, item.name, p, q, item.invoice?.clientId);
     }
 
-    // Process unlinked completed appointments
+    // Process unlinked completed appointments (exclude cancelled/refunded invoices)
     for (const appt of completedAppointments) {
+      const linkedInv = appt.appointment?.invoice;
+      if (linkedInv && (linkedInv.status === InvoiceStatus.CANCELLED || linkedInv.status === InvoiceStatus.REFUNDED || linkedInv.cancelledAt)) {
+        continue;
+      }
       const p = Number(appt.price) || 0;
       const sName = appt.service?.name || 'Spa Service';
       recordSale(appt.serviceId, sName, p, 1, appt.appointment?.clientId);
@@ -657,21 +779,49 @@ export class ReportsService {
       targetTechnicianId = authUser.id;
     }
 
-    // Fetch technicians
+    // Fetch technicians (or specific staff member if requested by ID)
     const technicians = await prisma.user.findMany({
-      where: {
-        role: { name: 'TECHNICIAN' },
-        id: targetTechnicianId ? targetTechnicianId : undefined,
-      },
+      where: targetTechnicianId
+        ? { id: targetTechnicianId }
+        : { role: { name: 'TECHNICIAN' } },
       include: {
         staffProfile: true,
       },
     });
 
+    const includeDetails = Boolean(targetTechnicianId);
+    const canViewCommission = authUser.role === 'MANAGER' || authUser.role === 'TECHNICIAN';
+
+    const getInvoiceNetFactor = (
+      inv:
+        | {
+            status?: InvoiceStatus | null;
+            cancelledAt?: Date | null;
+            total?: any;
+            refundedAmount?: any;
+            payments?: Array<{ amount: any; status: any }>;
+          }
+        | null
+        | undefined
+    ): number => {
+      if (!inv) return 1;
+      if (inv.status === InvoiceStatus.CANCELLED || inv.status === InvoiceStatus.REFUNDED || inv.cancelledAt) {
+        return 0;
+      }
+      if (inv.status !== InvoiceStatus.PARTIALLY_REFUNDED) return 1;
+      const validPaid = (inv.payments || [])
+        .filter((p) => p.status !== PaymentStatus.FAILED)
+        .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+      const basePaid = validPaid > 0 ? validPaid : Number(inv.total || 0);
+      const refunded = Number(inv.refundedAmount || 0);
+      if (basePaid <= 0) return 1;
+      return Math.max(0, Math.min(1, (basePaid - refunded) / basePaid));
+    };
+
     const performanceList: TechnicianPerformanceItem[] = [];
 
     for (const tech of technicians) {
-      // Completed services from both appointments AND paid invoices
+      // Completed services from both appointments AND active paid/partially refunded invoices
       const [appointmentServices, invoiceServices] = await Promise.all([
         prisma.appointmentService.findMany({
           where: {
@@ -682,7 +832,44 @@ export class ReportsService {
               lte: endDate,
             },
           },
-          select: { price: true },
+          include: {
+            service: { select: { name: true, category: true } },
+            appointment: {
+              select: {
+                status: true,
+                client: { select: { name: true } },
+                invoice: {
+                  select: {
+                    id: true,
+                    invoiceNumber: true,
+                    status: true,
+                    cancelledAt: true,
+                    total: true,
+                    refundedAmount: true,
+                    payments: { select: { amount: true, status: true } },
+                  },
+                },
+              },
+            },
+            invoiceItem: {
+              select: {
+                id: true,
+                invoice: {
+                  select: {
+                    id: true,
+                    invoiceNumber: true,
+                    status: true,
+                    cancelledAt: true,
+                    total: true,
+                    refundedAmount: true,
+                    clientName: true,
+                    client: { select: { name: true } },
+                    payments: { select: { amount: true, status: true } },
+                  },
+                },
+              },
+            },
+          },
         }),
         prisma.invoiceItem.findMany({
           where: {
@@ -691,36 +878,140 @@ export class ReportsService {
             appointmentServiceId: null,
             invoice: {
               date: { gte: startDate, lte: endDate },
-              status: InvoiceStatus.PAID,
+              status: { in: [InvoiceStatus.PAID, InvoiceStatus.PARTIALLY_REFUNDED] },
+              cancelledAt: null,
             },
           },
-          select: { price: true, quantity: true },
+          include: {
+            service: { select: { category: true } },
+            invoice: {
+              select: {
+                id: true,
+                invoiceNumber: true,
+                status: true,
+                date: true,
+                createdAt: true,
+                cancelledAt: true,
+                total: true,
+                refundedAmount: true,
+                clientName: true,
+                client: { select: { name: true } },
+                payments: { select: { amount: true, status: true } },
+              },
+            },
+          },
         }),
       ]);
 
-      const servicesCompleted =
-        appointmentServices.length +
-        invoiceServices.reduce((sum, it) => sum + (it.quantity || 1), 0);
-      const revenueGenerated =
-        appointmentServices.reduce((acc, s) => acc + Number(s.price), 0) +
-        invoiceServices.reduce((acc, s) => acc + Number(s.price) * (s.quantity || 1), 0);
+      // Fetch commission rows for this technician on active invoices in date range
+      const activeCommissions = canViewCommission
+        ? await prisma.technicianCommission.findMany({
+            where: {
+              technicianId: tech.id,
+              invoice: {
+                status: { in: [InvoiceStatus.PAID, InvoiceStatus.PARTIALLY_REFUNDED] },
+                cancelledAt: null,
+              },
+              OR: [
+                { invoice: { date: { gte: startDate, lte: endDate } } },
+                { createdAt: { gte: startDate, lte: endDate } },
+              ],
+            },
+            select: {
+              invoiceId: true,
+              appointmentServiceId: true,
+              totalCommission: true,
+            },
+          })
+        : [];
+
+      const commissionByApptSvc = new Map<string, number>();
+      const commissionsByInvoice = new Map<string, number>();
+      let commissionEarnedTotal = 0;
+
+      for (const tc of activeCommissions) {
+        const amt = Number(tc.totalCommission || 0);
+        commissionEarnedTotal += amt;
+        if (tc.appointmentServiceId) {
+          commissionByApptSvc.set(tc.appointmentServiceId, (commissionByApptSvc.get(tc.appointmentServiceId) || 0) + amt);
+        }
+        commissionsByInvoice.set(tc.invoiceId, (commissionsByInvoice.get(tc.invoiceId) || 0) + amt);
+      }
+
+      let servicesCompleted = 0;
+      let revenueGenerated = 0;
+      const serviceDetails: any[] = [];
+
+      for (const s of appointmentServices) {
+        if (s.appointment?.status === AppointmentStatus.CANCELLED) continue;
+        const linkedInvoice = s.invoiceItem?.invoice || s.appointment?.invoice;
+        const netFactor = getInvoiceNetFactor(linkedInvoice);
+        if (netFactor <= 0) continue;
+
+        const gross = Number(s.price || 0);
+        const net = Math.round(gross * netFactor * 100) / 100;
+        servicesCompleted += 1;
+        revenueGenerated += net;
+
+        if (includeDetails) {
+          const itemComm = commissionByApptSvc.get(s.id);
+          serviceDetails.push({
+            id: s.id,
+            source: 'APPOINTMENT',
+            serviceName: s.service?.name || 'Spa Service',
+            category: s.service?.category || null,
+            clientName: s.invoiceItem?.invoice?.client?.name || s.invoiceItem?.invoice?.clientName || s.appointment?.client?.name || 'Walk in',
+            invoiceId: linkedInvoice?.id || null,
+            invoiceNumber: linkedInvoice?.invoiceNumber || null,
+            invoiceStatus: linkedInvoice?.status || 'COMPLETED',
+            quantity: 1,
+            grossAmount: gross,
+            netAmount: net,
+            ...(canViewCommission && itemComm !== undefined ? { commissionEarned: itemComm } : {}),
+            performedAt: (s.completedAt || new Date()).toISOString(),
+          });
+        }
+      }
+
+      for (const it of invoiceServices) {
+        const netFactor = getInvoiceNetFactor(it.invoice);
+        if (netFactor <= 0) continue;
+
+        const qty = it.quantity || 1;
+        const gross = Number(it.price || 0) * qty;
+        const net = Math.round(gross * netFactor * 100) / 100;
+        servicesCompleted += qty;
+        revenueGenerated += net;
+
+        if (includeDetails) {
+          serviceDetails.push({
+            id: it.id,
+            source: 'INVOICE',
+            serviceName: it.name || 'Spa Service',
+            category: it.service?.category || null,
+            clientName: it.invoice?.client?.name || it.invoice?.clientName || 'Walk in',
+            invoiceId: it.invoice?.id || null,
+            invoiceNumber: it.invoice?.invoiceNumber || null,
+            invoiceStatus: it.invoice?.status || 'PAID',
+            quantity: qty,
+            grossAmount: gross,
+            netAmount: net,
+            ...(canViewCommission && it.invoice?.id && commissionsByInvoice.has(it.invoice.id)
+              ? { commissionEarned: commissionsByInvoice.get(it.invoice.id) }
+              : {}),
+            performedAt: (it.invoice?.createdAt || it.invoice?.date || new Date()).toISOString(),
+          });
+        }
+      }
+
+      revenueGenerated = Math.round(revenueGenerated * 100) / 100;
       const averageTicket = servicesCompleted > 0 ? Math.round(revenueGenerated / servicesCompleted) : 0;
 
-      let commissionEarned: number | undefined = undefined;
-
       // Sensitive financial data: Hide commission details from RECEPTION
-      if (authUser.role === 'MANAGER' || authUser.role === 'TECHNICIAN') {
-        const commsAgg = await prisma.technicianCommission.aggregate({
-          where: {
-            technicianId: tech.id,
-            createdAt: {
-              gte: startDate,
-              lte: endDate,
-            },
-          },
-          _sum: { totalCommission: true },
-        });
-        commissionEarned = Number(commsAgg._sum.totalCommission || 0);
+      const commissionEarned = canViewCommission ? Math.round(commissionEarnedTotal * 100) / 100 : undefined;
+
+      if (includeDetails) {
+        serviceDetails.sort((a, b) => new Date(b.performedAt).getTime() - new Date(a.performedAt).getTime());
       }
 
       performanceList.push({
@@ -732,6 +1023,7 @@ export class ReportsService {
         revenueGenerated,
         ...(commissionEarned !== undefined && { commissionEarned }),
         averageTicket,
+        ...(includeDetails && { serviceDetails }),
       });
     }
 

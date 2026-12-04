@@ -19,6 +19,7 @@ export declare class WhatsAppController {
     getInvoiceReceiptStatus(req: Request, res: Response, next: NextFunction): Promise<void>;
     triggerCelebrations(_req: Request, res: Response, next: NextFunction): Promise<void>;
     triggerRebookingReminders(req: Request, res: Response, next: NextFunction): Promise<void>;
+    triggerNewClientSecondOffer(req: Request, res: Response, next: NextFunction): Promise<void>;
     sendCustom(req: Request, res: Response, next: NextFunction): Promise<void>;
     getLogs(req: Request, res: Response, next: NextFunction): Promise<void>;
     retryMessage(req: Request, res: Response, next: NextFunction): Promise<void>;
