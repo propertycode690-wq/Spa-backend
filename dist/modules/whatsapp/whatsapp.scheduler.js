@@ -17,6 +17,9 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.getDoualaDateString = getDoualaDateString;
+exports.buildWeekdayDailyCloseCron = buildWeekdayDailyCloseCron;
+exports.parseVerifiedDailyCloseSchedule = parseVerifiedDailyCloseSchedule;
 exports.timeStringToCron = timeStringToCron;
 exports.rescheduleWhatsAppJob = rescheduleWhatsAppJob;
 exports.initWhatsAppScheduler = initWhatsAppScheduler;
@@ -27,6 +30,74 @@ const whatsapp_service_1 = require("./whatsapp.service");
 const holiday_service_1 = require("./holiday.service");
 const database_1 = __importDefault(require("../../config/database"));
 const WHATSAPP_TIMEZONE = 'Africa/Douala';
+function getDoualaDateString(date = new Date()) {
+    return new Intl.DateTimeFormat('en-CA', {
+        timeZone: WHATSAPP_TIMEZONE,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+    }).format(date);
+}
+/**
+ * Adds `offsetMinutes` (default +15) to an "HH:mm" closing time and returns cron expression "M H * * DOW".
+ */
+function buildWeekdayDailyCloseCron(closeTime, dayOfWeek, offsetMinutes = 15) {
+    const match = String(closeTime || '').trim().match(/^(\d{1,2}):(\d{2})$/);
+    if (!match)
+        return null;
+    const h = parseInt(match[1], 10);
+    const m = parseInt(match[2], 10);
+    if (h < 0 || h > 23 || m < 0 || m > 59)
+        return null;
+    const totalMins = (h * 60 + m + offsetMinutes) % (24 * 60);
+    const targetH = Math.floor(totalMins / 60);
+    const targetM = totalMins % 60;
+    return `${targetM} ${targetH} * * ${dayOfWeek}`;
+}
+/**
+ * Parses verified Monday–Sunday operating hours from DAILY_CLOSE_OPERATING_HOURS_JSON.
+ * Never invents or hardcodes missing weekdays: returns null unless all 7 days (0..6) are explicitly configured.
+ */
+function parseVerifiedDailyCloseSchedule() {
+    const raw = process.env.DAILY_CLOSE_OPERATING_HOURS_JSON;
+    if (!raw || !raw.trim())
+        return null;
+    try {
+        const parsed = JSON.parse(raw);
+        const dayMap = {
+            '0': 0, sunday: 0, sun: 0,
+            '1': 1, monday: 1, mon: 1,
+            '2': 2, tuesday: 2, tue: 2,
+            '3': 3, wednesday: 3, wed: 3,
+            '4': 4, thursday: 4, thu: 4,
+            '5': 5, friday: 5, fri: 5,
+            '6': 6, saturday: 6, sat: 6,
+        };
+        const result = {};
+        for (const [k, cfg] of Object.entries(parsed)) {
+            const dow = dayMap[String(k).toLowerCase()];
+            if (dow === undefined || !cfg)
+                continue;
+            if (cfg.isClosed) {
+                result[dow] = { closeTime: cfg.closeTime || '00:00', isClosed: true };
+                continue;
+            }
+            if (!cfg.closeTime || !buildWeekdayDailyCloseCron(cfg.closeTime, dow, 15)) {
+                return null;
+            }
+            result[dow] = { closeTime: cfg.closeTime, isClosed: false };
+        }
+        // Require all 7 days (Sunday=0 .. Saturday=6) to be explicitly configured
+        for (let dow = 0; dow <= 6; dow++) {
+            if (!result[dow])
+                return null;
+        }
+        return result;
+    }
+    catch {
+        return null;
+    }
+}
 const scheduledJobs = [];
 const jobRegistry = {};
 /**
@@ -86,6 +157,10 @@ function createGuardedJob(name, cronExpression, handler, registryKey) {
  */
 function rescheduleWhatsAppJob(type, newTiming) {
     const key = type.toUpperCase().replace(/-/g, '_');
+    if (key === 'DAILY_CLOSE_BOSS' && !parseVerifiedDailyCloseSchedule()) {
+        logger_1.logger.warn('[WhatsApp Scheduler] Ignoring DAILY_CLOSE_BOSS timing until verified Mon–Sun closing hours are configured.');
+        return false;
+    }
     const job = jobRegistry[key];
     if (!job) {
         logger_1.logger.info(`[WhatsApp Scheduler] Job ${key} not registered for dynamic daily rescheduling (event-driven or relative).`);
@@ -160,18 +235,36 @@ function initWhatsAppScheduler() {
             skippedCount: result.skippedCount,
         });
     }, 'REBOOKING');
-    // 4. Daily Close Boss Summary (Default 19:30)
-    createGuardedJob('Daily Close Boss Summary', '30 19 * * *', async () => {
-        const todayStr = new Date().toISOString().split('T')[0];
-        const systemAuthUser = { id: 'system', role: 'MANAGER', email: 'system@omegaspa.com' };
-        const bossPhone = whatsapp_service_1.whatsappService.getBossPhoneNumber();
-        const result = await whatsapp_service_1.whatsappService.triggerDailyCloseBoss({ businessDate: todayStr, recipientPhone: bossPhone }, systemAuthUser);
-        logger_1.logger.info('[WhatsApp Scheduler] Daily close summary dispatched to Boss', {
-            bossPhone,
-            alreadySent: result.alreadySent,
-            logId: result.log?.id,
-        });
-    }, 'DAILY_CLOSE_BOSS');
+    // 4. Daily Close Boss Summary — Scheduled ONLY from verified Mon–Sun operating hours (closing time + 15 min, Africa/Douala)
+    // Premature fixed 19:30 schedule is disabled; requires all 7 weekdays (including Saturday) to be configured before auto-firing.
+    const weeklySchedule = parseVerifiedDailyCloseSchedule();
+    if (!weeklySchedule) {
+        logger_1.logger.warn('[WhatsApp Scheduler] Automated Daily Close cron NOT enabled: fixed 19:30 removed and verified Monday–Sunday operating hours (including Saturday) are not yet configured. Set DAILY_CLOSE_OPERATING_HOURS_JSON after confirming hours.');
+    }
+    else {
+        const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+        for (let dow = 0; dow <= 6; dow++) {
+            const cfg = weeklySchedule[dow];
+            if (!cfg || cfg.isClosed)
+                continue;
+            const cronExpr = buildWeekdayDailyCloseCron(cfg.closeTime, dow, 15);
+            if (!cronExpr)
+                continue;
+            createGuardedJob(`Daily Close Boss Summary (${dayNames[dow]})`, cronExpr, async () => {
+                const todayStr = getDoualaDateString();
+                const systemAuthUser = { id: 'system', role: 'MANAGER', email: 'system@omegaspa.com' };
+                const bossPhone = whatsapp_service_1.whatsappService.getBossPhoneNumber();
+                const result = await whatsapp_service_1.whatsappService.triggerDailyCloseBoss({ businessDate: todayStr, recipientPhone: bossPhone }, systemAuthUser);
+                logger_1.logger.info('[WhatsApp Scheduler] Daily close summary processed for Boss', {
+                    day: dayNames[dow],
+                    businessDate: todayStr,
+                    bossPhone,
+                    alreadySent: result.alreadySent,
+                    logId: result.log?.id,
+                });
+            }, `DAILY_CLOSE_BOSS_${dow}`);
+        }
+    }
     // 4b. Daily 10:00 (Africa/Douala): New Client 2nd Visit Offer (7d post first visit)
     createGuardedJob('New Client Second Visit Offer', '0 10 * * *', async () => {
         const result = await whatsapp_service_1.whatsappService.processNewClientSecondOffers();

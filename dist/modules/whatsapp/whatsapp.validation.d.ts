@@ -70,14 +70,17 @@ export declare const dailyCloseTriggerSchema: z.ZodObject<{
     businessDate: z.ZodOptional<z.ZodString>;
     date: z.ZodOptional<z.ZodString>;
     recipientPhone: z.ZodOptional<z.ZodString>;
+    forceResend: z.ZodOptional<z.ZodBoolean>;
 }, "strip", z.ZodTypeAny, {
     date?: string | undefined;
     recipientPhone?: string | undefined;
     businessDate?: string | undefined;
+    forceResend?: boolean | undefined;
 }, {
     date?: string | undefined;
     recipientPhone?: string | undefined;
     businessDate?: string | undefined;
+    forceResend?: boolean | undefined;
 }>;
 export declare const processRemindersQuerySchema: z.ZodObject<{
     date: z.ZodOptional<z.ZodString>;

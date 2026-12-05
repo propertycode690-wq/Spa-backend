@@ -405,33 +405,63 @@ class NotificationEventBuilder {
     }
     /**
      * 7. Daily Close Manager / Boss Event
+     * Uses strict Africa/Douala (WAT, UTC+1) business day bounds, excludes FAILED payments & CANCELLED invoices,
+     * subtracts completed refunds, and counts unique served clients reliably across invoice.date edge cases.
      */
     async buildDailyCloseEvent(businessDate, authUserId, recipientPhoneOverride) {
-        const startOfDay = new Date(`${businessDate}T00:00:00.000Z`);
-        const endOfDay = new Date(`${businessDate}T23:59:59.999Z`);
-        // 1. All payments recorded for this day
+        const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(businessDate || '').trim());
+        let startOfDay;
+        let endOfDay;
+        if (dateMatch) {
+            const y = Number(dateMatch[1]);
+            const m = Number(dateMatch[2]);
+            const d = Number(dateMatch[3]);
+            // 00:00:00 WAT (UTC+1) = prev day 23:00:00.000Z; 23:59:59.999 WAT = same day 22:59:59.999Z
+            startOfDay = new Date(Date.UTC(y, m - 1, d, 0, 0, 0, 0) - 60 * 60 * 1000);
+            endOfDay = new Date(Date.UTC(y, m - 1, d, 23, 59, 59, 999) - 60 * 60 * 1000);
+        }
+        else {
+            startOfDay = new Date(`${businessDate}T00:00:00.000Z`);
+            endOfDay = new Date(`${businessDate}T23:59:59.999Z`);
+        }
+        // 1. All valid payments recorded for this Douala business day (excludes FAILED payments and CANCELLED invoices)
         const payments = await database_1.default.payment.findMany({
             where: {
                 paidAt: { gte: startOfDay, lte: endOfDay },
-            },
-        });
-        // 2. All paid invoices on this business date
-        const paidInvoices = await database_1.default.invoice.findMany({
-            where: {
-                date: { gte: startOfDay, lte: endOfDay },
-                status: client_1.InvoiceStatus.PAID,
+                status: { not: client_1.PaymentStatus.FAILED },
+                invoice: {
+                    status: { not: client_1.InvoiceStatus.CANCELLED },
+                },
             },
             include: {
-                payments: true,
+                invoice: {
+                    select: { id: true, appointmentId: true, status: true },
+                },
+            },
+        });
+        // 2. Failsafe: paid invoices on this business day without a separate Payment row
+        const paidInvoicesNoPayments = await database_1.default.invoice.findMany({
+            where: {
+                status: { in: [client_1.InvoiceStatus.PAID, client_1.InvoiceStatus.PARTIALLY_REFUNDED] },
+                payments: { none: {} },
+                OR: [
+                    { date: { gte: startOfDay, lte: endOfDay } },
+                    { createdAt: { gte: startOfDay, lte: endOfDay } },
+                ],
+            },
+            select: {
+                id: true,
+                total: true,
+                appointmentId: true,
             },
         });
         let totalRevenue = 0;
         let cashAmount = 0;
         let momoAmount = 0;
         let orangeAmount = 0;
-        const countedInvoiceIds = new Set();
+        const walkInPaidInvoiceIds = new Set();
         for (const p of payments) {
-            const amt = Number(p.amount);
+            const amt = Number(p.amount || 0);
             totalRevenue += amt;
             if (p.paymentMethod === 'CASH')
                 cashAmount += amt;
@@ -439,34 +469,55 @@ class NotificationEventBuilder {
                 momoAmount += amt;
             if (p.paymentMethod === 'ORANGE_MONEY')
                 orangeAmount += amt;
-            if (p.invoiceId)
-                countedInvoiceIds.add(p.invoiceId);
-        }
-        // Failsafe: Include revenue from paid invoices that do not have a separate payment record
-        for (const inv of paidInvoices) {
-            if (!countedInvoiceIds.has(inv.id) && inv.payments.length === 0) {
-                const invTotal = Number(inv.total || 0);
-                if (invTotal > 0) {
-                    totalRevenue += invTotal;
-                    cashAmount += invTotal; // default to cash if no method specified
-                }
+            if (p.invoiceId && !p.invoice?.appointmentId) {
+                walkInPaidInvoiceIds.add(p.invoiceId);
             }
         }
-        // 3. Clients served: count completed appointments + walk-in / direct paid invoices
+        for (const inv of paidInvoicesNoPayments) {
+            const invTotal = Number(inv.total || 0);
+            if (invTotal > 0) {
+                totalRevenue += invTotal;
+                cashAmount += invTotal; // default to cash if no payment method row exists
+            }
+            if (!inv.appointmentId) {
+                walkInPaidInvoiceIds.add(inv.id);
+            }
+        }
+        // 3. Deduct completed refunds processed within this business day
+        const completedRefunds = await database_1.default.invoiceRefund.findMany({
+            where: {
+                status: client_1.RefundStatus.COMPLETED,
+                refundedAt: { gte: startOfDay, lte: endOfDay },
+            },
+            select: {
+                amount: true,
+                refundMethod: true,
+            },
+        });
+        for (const rf of completedRefunds) {
+            const refAmt = Number(rf.amount || 0);
+            if (refAmt <= 0)
+                continue;
+            totalRevenue -= refAmt;
+            if (rf.refundMethod === 'CASH')
+                cashAmount -= refAmt;
+            if (rf.refundMethod === 'MTN_MOMO')
+                momoAmount -= refAmt;
+            if (rf.refundMethod === 'ORANGE_MONEY')
+                orangeAmount -= refAmt;
+        }
+        totalRevenue = Math.max(0, totalRevenue);
+        cashAmount = Math.max(0, cashAmount);
+        momoAmount = Math.max(0, momoAmount);
+        orangeAmount = Math.max(0, orangeAmount);
+        // 4. Clients served: completed appointments + distinct walk-in paid invoices settled on this Douala business day
         const completedAppointmentsCount = await database_1.default.appointment.count({
             where: {
                 appointmentDate: { gte: startOfDay, lte: endOfDay },
                 status: client_1.AppointmentStatus.COMPLETED,
             },
         });
-        const walkInPaidInvoicesCount = await database_1.default.invoice.count({
-            where: {
-                date: { gte: startOfDay, lte: endOfDay },
-                status: client_1.InvoiceStatus.PAID,
-                appointmentId: null,
-            },
-        });
-        const clientsServed = completedAppointmentsCount + walkInPaidInvoicesCount;
+        const clientsServed = completedAppointmentsCount + walkInPaidInvoiceIds.size;
         let recipientPhone = recipientPhoneOverride;
         if (!recipientPhone) {
             try {

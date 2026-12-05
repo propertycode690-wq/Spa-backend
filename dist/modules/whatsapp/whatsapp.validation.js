@@ -25,6 +25,7 @@ exports.dailyCloseTriggerSchema = zod_1.z.object({
     businessDate: zod_1.z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be YYYY-MM-DD').optional(),
     date: zod_1.z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be YYYY-MM-DD').optional(),
     recipientPhone: zod_1.z.string().optional(),
+    forceResend: zod_1.z.boolean().optional(),
 });
 exports.processRemindersQuerySchema = zod_1.z.object({
     date: zod_1.z.string().optional(),

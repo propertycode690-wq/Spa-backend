@@ -227,8 +227,24 @@ export declare class WhatsAppService {
     }>;
     /**
      * Send official Invoice PDF as an attached document via WhatsApp Cloud API
+     * - Supports per-invoice deduplication for automated sends (`options.auto = true`).
+     * - Allows intentional manual resend when `options.forceResend = true`.
      */
-    sendInvoicePdf(invoiceId: string, recipientPhoneOverride?: string): Promise<{
+    sendInvoicePdf(invoiceId: string, recipientPhoneOverride?: string, options?: {
+        auto?: boolean;
+        forceResend?: boolean;
+    }): Promise<{
+        alreadySent: boolean;
+        skipped: boolean;
+        success: boolean;
+        status: string;
+        failureReason: string;
+        errorCode: null;
+        errorCategory: null;
+        log: null;
+        filename: string;
+    } | {
+        alreadySent: boolean;
         success: boolean;
         status: import("../notifications").NotificationDeliveryStatus;
         failureReason: string | null;
@@ -252,6 +268,7 @@ export declare class WhatsAppService {
             scheduledFor: Date | null;
         };
         filename: string;
+        skipped?: undefined;
     }>;
     /**
      * Dispatch feedback request with rating link immediately when payment is collected
@@ -391,6 +408,9 @@ export declare class WhatsAppService {
     }>;
     /**
      * 7. Daily Close Summary to Manager / Boss
+     * - Uses Africa/Douala calendar date by default.
+     * - Enforces DB-backed idempotency so at most ONE successful automated report is sent per businessDate.
+     * - Allows explicit manual Manager resend when `input.forceResend === true`.
      */
     triggerDailyCloseBoss(input: DailyCloseTriggerInput, authUser: AuthContextUser): Promise<{
         alreadySent: boolean;

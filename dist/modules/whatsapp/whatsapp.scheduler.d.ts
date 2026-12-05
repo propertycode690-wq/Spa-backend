@@ -12,6 +12,20 @@
  *
  * Automatically initialized during backend startup via server.ts.
  */
+export declare function getDoualaDateString(date?: Date): string;
+export interface WeekdayClosingConfig {
+    closeTime: string;
+    isClosed?: boolean;
+}
+/**
+ * Adds `offsetMinutes` (default +15) to an "HH:mm" closing time and returns cron expression "M H * * DOW".
+ */
+export declare function buildWeekdayDailyCloseCron(closeTime: string, dayOfWeek: number, offsetMinutes?: number): string | null;
+/**
+ * Parses verified Monday–Sunday operating hours from DAILY_CLOSE_OPERATING_HOURS_JSON.
+ * Never invents or hardcodes missing weekdays: returns null unless all 7 days (0..6) are explicitly configured.
+ */
+export declare function parseVerifiedDailyCloseSchedule(): Record<number, WeekdayClosingConfig> | null;
 /**
  * Converts "HH:mm" (e.g. "10:00", "19:30") into a cron expression ("0 10 * * *", "30 19 * * *")
  */

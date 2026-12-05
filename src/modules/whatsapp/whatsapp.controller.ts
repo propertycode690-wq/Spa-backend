@@ -171,9 +171,11 @@ export class WhatsAppController {
 
   async sendInvoicePdf(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      const { invoiceId, phone } = req.body;
+      const { invoiceId, phone, forceResend } = req.body;
       if (!invoiceId) throw new AppError('invoiceId is required', HTTP_STATUS.BAD_REQUEST);
-      const result = await whatsappService.sendInvoicePdf(invoiceId, phone);
+      const result = await whatsappService.sendInvoicePdf(invoiceId, phone, {
+        forceResend: Boolean(forceResend),
+      });
       if (!result.success) {
         const statusCode =
           result.errorCategory === 'PERMANENT_PARAM' || result.errorCategory === 'PERMANENT_TEMPLATE'
@@ -189,7 +191,9 @@ export class WhatsAppController {
 
       res.status(HTTP_STATUS.OK).json({
         success: true,
-        message: 'PDF Receipt delivered to WhatsApp',
+        message: result.alreadySent
+          ? 'PDF Receipt was already delivered to WhatsApp'
+          : 'PDF Receipt delivered to WhatsApp',
         data: result,
       });
     } catch (error) {
@@ -287,6 +291,14 @@ export class WhatsAppController {
     try {
       const validated = sendCustomMessageSchema.parse(req.body);
       const result = await whatsappService.sendCustomMessage(validated as any);
+      if (result.log?.status === 'FAILED') {
+        res.status(502).json({
+          success: false,
+          message: result.log.failureReason || 'WhatsApp message delivery failed',
+          data: result,
+        });
+        return;
+      }
 
       res.status(HTTP_STATUS.OK).json({
         success: true,

@@ -25,6 +25,7 @@ export const dailyCloseTriggerSchema = z.object({
   businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be YYYY-MM-DD').optional(),
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be YYYY-MM-DD').optional(),
   recipientPhone: z.string().optional(),
+  forceResend: z.boolean().optional(),
 });
 
 export const processRemindersQuerySchema = z.object({

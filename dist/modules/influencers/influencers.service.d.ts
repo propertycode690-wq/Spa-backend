@@ -139,9 +139,9 @@ export declare class InfluencersService {
             notes: string | null;
             paidAt: Date;
             amount: Prisma.Decimal;
+            reference: string | null;
             influencerId: string;
             payoutMethod: import(".prisma/client").$Enums.InfluencerPayoutMethod;
-            reference: string | null;
             paidById: string | null;
         })[];
         referredClients: {
@@ -354,9 +354,9 @@ export declare class InfluencersService {
         notes: string | null;
         paidAt: Date;
         amount: Prisma.Decimal;
+        reference: string | null;
         influencerId: string;
         payoutMethod: import(".prisma/client").$Enums.InfluencerPayoutMethod;
-        reference: string | null;
         paidById: string | null;
     }>;
     getPayouts(influencerId?: string): Promise<({
@@ -377,9 +377,9 @@ export declare class InfluencersService {
         notes: string | null;
         paidAt: Date;
         amount: Prisma.Decimal;
+        reference: string | null;
         influencerId: string;
         payoutMethod: import(".prisma/client").$Enums.InfluencerPayoutMethod;
-        reference: string | null;
         paidById: string | null;
     })[]>;
     private sendInfluencerUsageNotification;

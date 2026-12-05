@@ -2,7 +2,7 @@ import prisma from '../../config/database';
 import { AppError } from '../../middleware/errorHandler';
 import { HTTP_STATUS } from '../../config/constants';
 import { NotificationEventData } from './notification.types';
-import { AppointmentStatus, InvoiceStatus } from '@prisma/client';
+import { AppointmentStatus, InvoiceStatus, PaymentStatus, RefundStatus } from '@prisma/client';
 
 /**
  * Channel-Independent Notification Event Builder
@@ -454,30 +454,59 @@ export class NotificationEventBuilder {
 
   /**
    * 7. Daily Close Manager / Boss Event
+   * Uses strict Africa/Douala (WAT, UTC+1) business day bounds, excludes FAILED payments & CANCELLED invoices,
+   * subtracts completed refunds, and counts unique served clients reliably across invoice.date edge cases.
    */
   async buildDailyCloseEvent(
     businessDate: string,
     authUserId: string,
     recipientPhoneOverride?: string
   ): Promise<NotificationEventData> {
-    const startOfDay = new Date(`${businessDate}T00:00:00.000Z`);
-    const endOfDay = new Date(`${businessDate}T23:59:59.999Z`);
+    const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(businessDate || '').trim());
+    let startOfDay: Date;
+    let endOfDay: Date;
+    if (dateMatch) {
+      const y = Number(dateMatch[1]);
+      const m = Number(dateMatch[2]);
+      const d = Number(dateMatch[3]);
+      // 00:00:00 WAT (UTC+1) = prev day 23:00:00.000Z; 23:59:59.999 WAT = same day 22:59:59.999Z
+      startOfDay = new Date(Date.UTC(y, m - 1, d, 0, 0, 0, 0) - 60 * 60 * 1000);
+      endOfDay = new Date(Date.UTC(y, m - 1, d, 23, 59, 59, 999) - 60 * 60 * 1000);
+    } else {
+      startOfDay = new Date(`${businessDate}T00:00:00.000Z`);
+      endOfDay = new Date(`${businessDate}T23:59:59.999Z`);
+    }
 
-    // 1. All payments recorded for this day
+    // 1. All valid payments recorded for this Douala business day (excludes FAILED payments and CANCELLED invoices)
     const payments = await prisma.payment.findMany({
       where: {
         paidAt: { gte: startOfDay, lte: endOfDay },
+        status: { not: PaymentStatus.FAILED },
+        invoice: {
+          status: { not: InvoiceStatus.CANCELLED },
+        },
+      },
+      include: {
+        invoice: {
+          select: { id: true, appointmentId: true, status: true },
+        },
       },
     });
 
-    // 2. All paid invoices on this business date
-    const paidInvoices = await prisma.invoice.findMany({
+    // 2. Failsafe: paid invoices on this business day without a separate Payment row
+    const paidInvoicesNoPayments = await prisma.invoice.findMany({
       where: {
-        date: { gte: startOfDay, lte: endOfDay },
-        status: InvoiceStatus.PAID,
+        status: { in: [InvoiceStatus.PAID, InvoiceStatus.PARTIALLY_REFUNDED] },
+        payments: { none: {} },
+        OR: [
+          { date: { gte: startOfDay, lte: endOfDay } },
+          { createdAt: { gte: startOfDay, lte: endOfDay } },
+        ],
       },
-      include: {
-        payments: true,
+      select: {
+        id: true,
+        total: true,
+        appointmentId: true,
       },
     });
 
@@ -486,29 +515,57 @@ export class NotificationEventBuilder {
     let momoAmount = 0;
     let orangeAmount = 0;
 
-    const countedInvoiceIds = new Set<string>();
+    const walkInPaidInvoiceIds = new Set<string>();
 
     for (const p of payments) {
-      const amt = Number(p.amount);
+      const amt = Number(p.amount || 0);
       totalRevenue += amt;
       if (p.paymentMethod === 'CASH') cashAmount += amt;
       if (p.paymentMethod === 'MTN_MOMO') momoAmount += amt;
       if (p.paymentMethod === 'ORANGE_MONEY') orangeAmount += amt;
-      if (p.invoiceId) countedInvoiceIds.add(p.invoiceId);
-    }
-
-    // Failsafe: Include revenue from paid invoices that do not have a separate payment record
-    for (const inv of paidInvoices) {
-      if (!countedInvoiceIds.has(inv.id) && inv.payments.length === 0) {
-        const invTotal = Number(inv.total || 0);
-        if (invTotal > 0) {
-          totalRevenue += invTotal;
-          cashAmount += invTotal; // default to cash if no method specified
-        }
+      if (p.invoiceId && !p.invoice?.appointmentId) {
+        walkInPaidInvoiceIds.add(p.invoiceId);
       }
     }
 
-    // 3. Clients served: count completed appointments + walk-in / direct paid invoices
+    for (const inv of paidInvoicesNoPayments) {
+      const invTotal = Number(inv.total || 0);
+      if (invTotal > 0) {
+        totalRevenue += invTotal;
+        cashAmount += invTotal; // default to cash if no payment method row exists
+      }
+      if (!inv.appointmentId) {
+        walkInPaidInvoiceIds.add(inv.id);
+      }
+    }
+
+    // 3. Deduct completed refunds processed within this business day
+    const completedRefunds = await prisma.invoiceRefund.findMany({
+      where: {
+        status: RefundStatus.COMPLETED,
+        refundedAt: { gte: startOfDay, lte: endOfDay },
+      },
+      select: {
+        amount: true,
+        refundMethod: true,
+      },
+    });
+
+    for (const rf of completedRefunds) {
+      const refAmt = Number(rf.amount || 0);
+      if (refAmt <= 0) continue;
+      totalRevenue -= refAmt;
+      if (rf.refundMethod === 'CASH') cashAmount -= refAmt;
+      if (rf.refundMethod === 'MTN_MOMO') momoAmount -= refAmt;
+      if (rf.refundMethod === 'ORANGE_MONEY') orangeAmount -= refAmt;
+    }
+
+    totalRevenue = Math.max(0, totalRevenue);
+    cashAmount = Math.max(0, cashAmount);
+    momoAmount = Math.max(0, momoAmount);
+    orangeAmount = Math.max(0, orangeAmount);
+
+    // 4. Clients served: completed appointments + distinct walk-in paid invoices settled on this Douala business day
     const completedAppointmentsCount = await prisma.appointment.count({
       where: {
         appointmentDate: { gte: startOfDay, lte: endOfDay },
@@ -516,15 +573,7 @@ export class NotificationEventBuilder {
       },
     });
 
-    const walkInPaidInvoicesCount = await prisma.invoice.count({
-      where: {
-        date: { gte: startOfDay, lte: endOfDay },
-        status: InvoiceStatus.PAID,
-        appointmentId: null,
-      },
-    });
-
-    const clientsServed = completedAppointmentsCount + walkInPaidInvoicesCount;
+    const clientsServed = completedAppointmentsCount + walkInPaidInvoiceIds.size;
 
     let recipientPhone: string | undefined = recipientPhoneOverride;
 

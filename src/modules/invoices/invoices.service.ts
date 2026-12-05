@@ -259,7 +259,13 @@ export class InvoicesService {
 
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
       try {
-        const dateObj = data.date ? new Date(data.date) : new Date();
+        const doualaDateStr = new Intl.DateTimeFormat('en-CA', {
+          timeZone: 'Africa/Douala',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+        }).format(new Date());
+        const dateObj = data.date ? new Date(data.date) : new Date(`${doualaDateStr}T00:00:00.000Z`);
         const dateStr = dateObj.toISOString().slice(0, 10).replace(/-/g, '');
         const prefix = `INV-${dateStr}-`;
 
@@ -683,6 +689,12 @@ export class InvoicesService {
           if (invoice.clientId || invoice.clientPhone) {
             whatsappService.sendInvoiceFeedback(invoice.id).catch((err) => {
               logger.error('[Invoices] Auto invoice feedback WhatsApp failed (non-blocking)', {
+                invoiceId: invoice.id,
+                error: err?.message || String(err),
+              });
+            });
+            whatsappService.sendInvoicePdf(invoice.id, undefined, { auto: true }).catch((err) => {
+              logger.error('[Invoices] Auto invoice PDF WhatsApp failed (non-blocking)', {
                 invoiceId: invoice.id,
                 error: err?.message || String(err),
               });

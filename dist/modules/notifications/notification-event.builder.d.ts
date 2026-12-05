@@ -58,6 +58,8 @@ export declare class NotificationEventBuilder {
     buildRebookingEvent(clientId: string, businessDate?: string): Promise<NotificationEventData>;
     /**
      * 7. Daily Close Manager / Boss Event
+     * Uses strict Africa/Douala (WAT, UTC+1) business day bounds, excludes FAILED payments & CANCELLED invoices,
+     * subtracts completed refunds, and counts unique served clients reliably across invoice.date edge cases.
      */
     buildDailyCloseEvent(businessDate: string, authUserId: string, recipientPhoneOverride?: string): Promise<NotificationEventData>;
 }

@@ -119,10 +119,16 @@ class PaymentsService {
             }
             return payment;
         });
-        // Fire WhatsApp feedback link on payment collect (non-blocking)
+        // Fire WhatsApp feedback link & PDF receipt on full payment collect (non-blocking)
         if (isFullyPaid && (invoice.clientId || invoice.clientPhone)) {
             whatsapp_service_1.whatsappService.sendInvoiceFeedback(invoice.id).catch((err) => {
                 logger_1.logger.warn('[Payments] WhatsApp feedback link trigger failed (non-blocking)', {
+                    invoiceId: invoice.id,
+                    error: err?.message || String(err),
+                });
+            });
+            whatsapp_service_1.whatsappService.sendInvoicePdf(invoice.id, undefined, { auto: true }).catch((err) => {
+                logger_1.logger.warn('[Payments] WhatsApp invoice PDF trigger failed (non-blocking)', {
                     invoiceId: invoice.id,
                     error: err?.message || String(err),
                 });

@@ -813,8 +813,10 @@ class WhatsAppService {
     }
     /**
      * Send official Invoice PDF as an attached document via WhatsApp Cloud API
+     * - Supports per-invoice deduplication for automated sends (`options.auto = true`).
+     * - Allows intentional manual resend when `options.forceResend = true`.
      */
-    async sendInvoicePdf(invoiceId, recipientPhoneOverride) {
+    async sendInvoicePdf(invoiceId, recipientPhoneOverride, options = {}) {
         const invoice = await database_1.default.invoice.findUnique({
             where: { id: invoiceId },
             include: {
@@ -822,17 +824,77 @@ class WhatsAppService {
                     include: { loyalty: true },
                 },
                 payments: {
-                    orderBy: { paidAt: 'desc' },
-                    take: 1,
+                    orderBy: { paidAt: 'asc' },
                 },
                 items: true,
             },
         });
         if (!invoice)
             throw new errorHandler_1.AppError('Invoice not found', constants_1.HTTP_STATUS.NOT_FOUND);
+        const invNum = invoice.invoiceNumber || invoice.id.slice(0, 8);
+        const defaultFilename = `OMEGA_SPA_Receipt_${invNum}.pdf`;
+        // Per-invoice deduplication: skip duplicate if a PDF was already SENT/DELIVERED/QUEUED unless forceResend is requested
+        if (!options.forceResend) {
+            const existingPdfLog = await database_1.default.whatsAppMessageLog.findFirst({
+                where: {
+                    invoiceId: invoice.id,
+                    automationType: whatsapp_types_1.WhatsAppAutomationType.PAYMENT_CONFIRMATION,
+                    status: { in: ['SENT', 'DELIVERED', 'QUEUED'] },
+                    message: { startsWith: '[PDF Attachment]' },
+                },
+                orderBy: { createdAt: 'desc' },
+            });
+            if (existingPdfLog) {
+                logger_1.logger.info(`[WhatsApp] Invoice PDF already delivered/queued for ${invNum} (${invoice.id}). Skipping duplicate.`);
+                return {
+                    alreadySent: true,
+                    success: true,
+                    status: existingPdfLog.status,
+                    failureReason: null,
+                    errorCode: null,
+                    errorCategory: null,
+                    log: existingPdfLog,
+                    filename: defaultFilename,
+                };
+            }
+        }
+        const autoIdempotencyKey = `invoice-pdf-auto:${invoice.id}`;
+        if (options.auto && !options.forceResend) {
+            const existingAutoAttempt = await database_1.default.whatsAppMessageLog.findUnique({
+                where: { idempotencyKey: autoIdempotencyKey },
+            });
+            if (existingAutoAttempt && existingAutoAttempt.status !== 'FAILED') {
+                return {
+                    alreadySent: true,
+                    success: existingAutoAttempt.status === 'SENT' || existingAutoAttempt.status === 'DELIVERED' || existingAutoAttempt.status === 'QUEUED',
+                    status: existingAutoAttempt.status,
+                    failureReason: existingAutoAttempt.failureReason || null,
+                    errorCode: null,
+                    errorCategory: null,
+                    log: existingAutoAttempt,
+                    filename: defaultFilename,
+                };
+            }
+        }
         const phone = recipientPhoneOverride || invoice.client?.phone || invoice.client?.whatsapp || invoice.clientPhone;
-        if (!phone)
+        if (!phone || !phone.trim()) {
+            if (options.auto) {
+                logger_1.logger.info(`[WhatsApp] Auto PDF delivery skipped for ${invNum}: no phone number on invoice or client.`);
+                return {
+                    alreadySent: false,
+                    skipped: true,
+                    success: false,
+                    status: 'SKIPPED',
+                    failureReason: 'Client has no phone number on file',
+                    errorCode: null,
+                    errorCategory: null,
+                    log: null,
+                    filename: defaultFilename,
+                };
+            }
             throw new errorHandler_1.AppError('Client has no phone number on file', constants_1.HTTP_STATUS.BAD_REQUEST);
+        }
+        const cleanPhone = phone.trim();
         // 1. Generate PDF buffer
         const { buffer, filename } = await invoice_pdf_service_1.invoicePdfService.generateInvoicePdf(invoiceId);
         // Look up or generate feedback token so EVERY receipt includes feedback link
@@ -889,7 +951,6 @@ class WhatsAppService {
             ? `\nSubtotal: ${subtotalNum.toLocaleString()} FCFA\n${discountLines.join('\n')}`
             : '';
         const clientLang = this.normalizeLanguage(invoice.client?.preferredLanguage);
-        const invNum = invoice.invoiceNumber || invoice.id.slice(0, 8);
         const captionEn = `🧾 *OMEGA SPA Official Receipt* — Invoice ${invNum}${breakdownText}\nTotal: ${totalNum.toLocaleString()} FCFA${feedbackText}\n\nThank you for your visit! 🌿`;
         const captionFr = `🧾 *Reçu Officiel OMEGA SPA* — Facture ${invNum}${breakdownText}\nTotal : ${totalNum.toLocaleString()} FCFA${feedbackText}\n\nMerci pour votre visite ! 🌿`;
         const caption = clientLang === 'EN'
@@ -906,9 +967,12 @@ class WhatsAppService {
                 resolvedLanguage: pdfTplResolution.resolvedLanguage,
             });
         }
+        const paymentMethodSummary = invoice.payments && invoice.payments.length > 1
+            ? Array.from(new Set(invoice.payments.map((p) => (0, metaTemplateRegistry_1.formatPaymentMethodLabel)(p.paymentMethod)))).join(' + ')
+            : (0, metaTemplateRegistry_1.formatPaymentMethodLabel)(invoice.payments?.[0]?.paymentMethod);
         // 2. Dispatch document via Meta API (tries invoice_pdf_receipt template first)
         const result = await whatsapp_adapter_1.whatsappAdapter.sendDocument({
-            recipientPhone: phone,
+            recipientPhone: cleanPhone,
             buffer,
             filename,
             caption,
@@ -919,27 +983,52 @@ class WhatsAppService {
                     (0, metaTemplateRegistry_1.sanitizeTemplateParam)(invoice.client?.name || invoice.clientName, 'Valued Guest'),
                     Number(invoice.total || 0).toLocaleString(),
                     (0, metaTemplateRegistry_1.sanitizeTemplateParam)(invNum, 'INV'),
-                    (0, metaTemplateRegistry_1.formatPaymentMethodLabel)(invoice.payments?.[0]?.paymentMethod),
+                    paymentMethodSummary,
                     (0, metaTemplateRegistry_1.sanitizeTemplateParam)(invoice.client?.loyalty?.balance ?? 0, '0'),
                 ],
             },
         });
-        // 3. Log dispatch
+        // 3. Log dispatch (update FAILED auto record on retry, or create clean new log row)
         const now = new Date();
-        const log = await database_1.default.whatsAppMessageLog.create({
-            data: {
-                clientId: invoice.clientId,
-                invoiceId: invoice.id,
-                automationType: whatsapp_types_1.WhatsAppAutomationType.PAYMENT_CONFIRMATION,
-                recipientPhone: phone,
-                message: `[PDF Attachment] ${filename} - ${caption}`,
-                providerMessageId: result.providerMessageId || null,
-                status: result.status,
-                failureReason: result.failureReason || null,
-                idempotencyKey: `invoice-pdf:${invoice.id}:${Date.now()}`,
-                sentAt: result.status === 'SENT' ? now : null,
-            },
-        });
+        const desiredIdempotencyKey = options.auto && !options.forceResend ? autoIdempotencyKey : `invoice-pdf:${invoice.id}:${Date.now()}`;
+        const log = options.auto && !options.forceResend
+            ? await database_1.default.whatsAppMessageLog.upsert({
+                where: { idempotencyKey: desiredIdempotencyKey },
+                create: {
+                    clientId: invoice.clientId,
+                    invoiceId: invoice.id,
+                    automationType: whatsapp_types_1.WhatsAppAutomationType.PAYMENT_CONFIRMATION,
+                    recipientPhone: cleanPhone,
+                    message: `[PDF Attachment] ${filename} - ${caption}`,
+                    providerMessageId: result.providerMessageId || null,
+                    status: result.status,
+                    failureReason: result.failureReason || null,
+                    idempotencyKey: desiredIdempotencyKey,
+                    sentAt: result.status === 'SENT' ? now : null,
+                },
+                update: {
+                    recipientPhone: cleanPhone,
+                    message: `[PDF Attachment] ${filename} - ${caption}`,
+                    providerMessageId: result.providerMessageId || null,
+                    status: result.status,
+                    failureReason: result.failureReason || null,
+                    sentAt: result.status === 'SENT' ? now : null,
+                },
+            })
+            : await database_1.default.whatsAppMessageLog.create({
+                data: {
+                    clientId: invoice.clientId,
+                    invoiceId: invoice.id,
+                    automationType: whatsapp_types_1.WhatsAppAutomationType.PAYMENT_CONFIRMATION,
+                    recipientPhone: cleanPhone,
+                    message: `[PDF Attachment] ${filename} - ${caption}`,
+                    providerMessageId: result.providerMessageId || null,
+                    status: result.status,
+                    failureReason: result.failureReason || null,
+                    idempotencyKey: desiredIdempotencyKey,
+                    sentAt: result.status === 'SENT' ? now : null,
+                },
+            });
         if (invoice.clientId) {
             await database_1.default.clientHistory.create({
                 data: {
@@ -950,6 +1039,7 @@ class WhatsAppService {
             });
         }
         return {
+            alreadySent: false,
             success: result.success,
             status: result.status,
             failureReason: result.failureReason || null,
@@ -1243,24 +1333,55 @@ class WhatsAppService {
     }
     /**
      * 7. Daily Close Summary to Manager / Boss
+     * - Uses Africa/Douala calendar date by default.
+     * - Enforces DB-backed idempotency so at most ONE successful automated report is sent per businessDate.
+     * - Allows explicit manual Manager resend when `input.forceResend === true`.
      */
     async triggerDailyCloseBoss(input, authUser) {
         const now = new Date();
-        const businessDate = input.businessDate || input.date || now.toISOString().split('T')[0];
+        const doualaToday = new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Africa/Douala',
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+        }).format(now);
+        const businessDate = input.businessDate || input.date || doualaToday;
+        const forceResend = Boolean(input.forceResend);
+        // Database-backed duplicate prevention: block automated duplicates once a report for businessDate succeeded/queued
+        if (!forceResend) {
+            const existingSuccess = await database_1.default.whatsAppMessageLog.findFirst({
+                where: {
+                    automationType: whatsapp_types_1.WhatsAppAutomationType.DAILY_CLOSE_BOSS,
+                    status: { in: ['SENT', 'DELIVERED', 'QUEUED'] },
+                    OR: [
+                        { idempotencyKey: `daily-close:${businessDate}` },
+                        { idempotencyKey: { startsWith: `daily-close:${businessDate}:` } },
+                    ],
+                },
+                orderBy: { createdAt: 'desc' },
+            });
+            if (existingSuccess) {
+                logger_1.logger.info(`[WhatsApp Daily Close] Report already sent/queued for ${businessDate} (${existingSuccess.id}). Skipping duplicate.`);
+                return {
+                    alreadySent: true,
+                    log: existingSuccess,
+                };
+            }
+        }
         const targetRecipientPhone = (input.recipientPhone && input.recipientPhone.trim())
             ? input.recipientPhone.trim()
             : (this.getBossPhoneNumber() || '+237676761349');
         if (input.recipientPhone && input.recipientPhone.trim()) {
             await this.setBossPhoneNumber(input.recipientPhone.trim()).catch(() => { });
         }
-        // Ensure DAILY_CLOSE_BOSS automation is active in database
+        // Ensure DAILY_CLOSE_BOSS automation is active in database (without overriding configured timing)
         await database_1.default.whatsAppAutomation.upsert({
             where: { type: whatsapp_types_1.WhatsAppAutomationType.DAILY_CLOSE_BOSS },
             create: {
                 type: whatsapp_types_1.WhatsAppAutomationType.DAILY_CLOSE_BOSS,
                 isActive: true,
                 template: 'OMEGA SPA Daily Close Summary ({todayDate}): Total Revenue: {totalRevenue} FCFA | Clients Served: {clientsServed} | Cash: {cashAmount} FCFA | MoMo: {momoAmount} FCFA | Orange: {orangeAmount} FCFA.',
-                timing: '19:30',
+                timing: null,
             },
             update: {
                 isActive: true,
@@ -1269,9 +1390,21 @@ class WhatsAppService {
         const event = await notification_event_builder_1.notificationEventBuilder.buildDailyCloseEvent(businessDate, authUser.id, targetRecipientPhone);
         const setting = await this.getAutomationByType(whatsapp_types_1.WhatsAppAutomationType.DAILY_CLOSE_BOSS);
         const { message, templateLanguage } = this.compileLocalizedMessage(setting, 'EN', event.placeholders);
-        // Timestamped idempotency key ensures manual clicks from Manager dashboard always dispatch
+        const canonicalKey = `daily-close:${businessDate}`;
         const cleanDigits = targetRecipientPhone.replace(/[^\d]/g, '') || 'boss';
-        const idempotencyKey = `daily-close:${businessDate}:${cleanDigits}:${Date.now()}`;
+        let idempotencyKey = canonicalKey;
+        if (forceResend) {
+            idempotencyKey = `daily-close:${businessDate}:${cleanDigits}:${Date.now()}`;
+        }
+        else {
+            // Allow safe retry if a previous automated attempt exists with status FAILED
+            const existingCanonical = await database_1.default.whatsAppMessageLog.findUnique({
+                where: { idempotencyKey: canonicalKey },
+            });
+            if (existingCanonical && existingCanonical.status === 'FAILED') {
+                idempotencyKey = `daily-close:${businessDate}:retry:${Date.now()}`;
+            }
+        }
         const finalRecipientPhone = targetRecipientPhone || event.recipient.phone || '+237676761349';
         return this.dispatchMessage({
             recipientPhone: finalRecipientPhone,

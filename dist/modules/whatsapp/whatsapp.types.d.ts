@@ -54,6 +54,7 @@ export interface DailyCloseTriggerInput {
     businessDate?: string;
     date?: string;
     recipientPhone?: string;
+    forceResend?: boolean;
 }
 export interface MessageLogsQueryFilter {
     status?: WhatsAppMessageStatus;

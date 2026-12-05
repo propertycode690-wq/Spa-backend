@@ -133,10 +133,16 @@ export class PaymentsService {
       return payment;
     });
 
-    // Fire WhatsApp feedback link on payment collect (non-blocking)
+    // Fire WhatsApp feedback link & PDF receipt on full payment collect (non-blocking)
     if (isFullyPaid && (invoice.clientId || invoice.clientPhone)) {
       whatsappService.sendInvoiceFeedback(invoice.id).catch((err: any) => {
         logger.warn('[Payments] WhatsApp feedback link trigger failed (non-blocking)', {
+          invoiceId: invoice.id,
+          error: err?.message || String(err),
+        });
+      });
+      whatsappService.sendInvoicePdf(invoice.id, undefined, { auto: true }).catch((err: any) => {
+        logger.warn('[Payments] WhatsApp invoice PDF trigger failed (non-blocking)', {
           invoiceId: invoice.id,
           error: err?.message || String(err),
         });
